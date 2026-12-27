@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """车机库补丁组引擎（Tesla INFOZ 2026.26.200.11）。
 
-vent / theater / drivemodes / otahide / summon 五组共用 /var/car-menu 下同一份
+vent / theater / drivemodes / otahide / summon / fsd 六组共用 /var/car-menu 下同一份
 副本 + bind-mount 覆盖 /usr 原件，所以不能各自独占文件：本引擎每组只改自己那
 几处字节（绝对目标值），启用 / 回退互不影响，也不动 /usr 原件。
 
@@ -209,7 +209,7 @@ def apply_lib(gid):
     if not ok:
         return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
 
-    # 副本不存在才从原版复制（之后一直复用同一份，五组叠加）
+    # 副本不存在才从原版复制（之后一直复用同一份，六组叠加）
     vars_ = sorted({p["var"] for p in g["patches"]})
     ens = ["mkdir -p /var/car-menu"]
     for var in vars_:
@@ -261,9 +261,12 @@ def apply_lib(gid):
 
     for var in vars_:
         f = FILES[var]
-        ok, o, e = ssh_ok("mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s "
-                          "2>/dev/null; awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts"
-                          % (f["copy"], f["path"], f["path"], f["path"]), timeout=60)
+        # 已经挂着的别再挂一层：叠加第二组时 mount --bind 同一对会再叠一层，
+        # 回滚时只卸一次就留下残层（后面 umount 又会踩到它）。
+        ok, o, e = ssh_ok("if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then echo mounted; "
+                          "else mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s "
+                          "2>/dev/null && awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; fi"
+                          % (f["path"], f["copy"], f["path"], f["path"], f["path"]), timeout=60)
         steps.append({"step": "bind-mount %s" % var, "ok": ok and "mounted" in o,
                       "detail": (o or e).strip()})
         if not (ok and "mounted" in o):
@@ -318,8 +321,10 @@ def revert_lib(gid):
             steps.append({"step": "保留 %s 挂载" % var, "ok": True,
                           "detail": "还有其它组在用这份副本"})
             continue
-        ok, o, e = ssh_ok("umount %s 2>&1; rm -f %s; echo cleaned"
-                          % (f["path"], f["copy"]), timeout=60)
+        ok, o, e = ssh_ok("n=$(awk -v t=%s '$2==t' /proc/mounts | wc -l); "
+                          "while [ \"$n\" -gt 0 ]; do umount %s 2>&1 || break; n=$((n-1)); done; "
+                          "rm -f %s; echo cleaned"
+                          % (f["path"], f["path"], f["copy"]), timeout=60)
         steps.append({"step": "卸载并清理 %s" % var, "ok": ok,
                       "detail": (o or e).strip()[:200]})
 

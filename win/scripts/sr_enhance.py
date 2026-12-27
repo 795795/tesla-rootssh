@@ -1,43 +1,59 @@
 #!/usr/bin/env python3
-"""SR 显示增强（lane-smooth-tesla）——libApVizGodot + ap_visualization.zip。
+"""SR 显示增强（lane-smooth-tesla）—— libApVizGodot + ap_visualization.zip。
 
-上游只发脚本不发产物（86 MB 原版库在车上），所以这里在**本机**用原版库现场
-构建：从车机拉 libApVizGodot.so.1.0.0 和 ap_visualization.zip → 打 dd 补丁 →
-注入 lane_smooth 代码页 → 加路口鸟瞰补丁 → 上传回 /var/car-menu → bind-mount。
+上游只发脚本不发产物。老做法是把 3 MB 的库和 155 MB 的资源包拉回本机、本机
+构建再推回去 —— 一趟 310 MB，而且一开始就得 `sv stop apviz`：拉包的那几分钟里
+车机 SR 画面（含车模）是空的，网慢一点看着就像卡死在这儿。
 
-代码页（lane_smooth.c 用上游同参数编译）已固化为数据模块 lane_smooth_data.py，
-所以本机不需要 zig 工具链。
+现在改成**在车机上原地构建**，来回只搬几十 KB：
+  · lib：读 8 KB ELF 头（算段表布局）→ 车机上 cp 一份副本 → dd 打 28 处补丁
+    （18 处 dd 补丁 + 10 处 hook）→ 追加段表页 + 代码页（base64，约 8 KB）；
+  · zip：只读中央目录 + 4 个目标条目（shader + 三套配色）→ 本机改完把新压缩字
+    节与头部字段 dd 写回副本，155 MB 不动；
+  · apviz 全程照常跑，只在最后「停 → 换挂载 → 起」那几秒是断的。
 
 子命令：
-  --status            车机侧现状（层数 / 哈希 / 挂载 / apviz 服务）
-  --build             拉原版 + 本机构建（写到临时目录，返回路径与哈希）
-  --apply             一键启用（拉 → 构建 → 上传 → bind → 重启 apviz）
-  --revert            回到原版（逐层 umount + 原版哈希校验 + 重启）
+  --status                  车机侧现状（尺寸 / 哈希 / 挂载 / apviz 服务 / xpin）
+  --apply                   一键启用
+  --revert                  回到原版
+  --build --lib X --zip Y   纯本地构建（离线验证，不碰车机）
 """
 import os
 import sys
+import io
+import re
 import json
-import hashlib
+import zlib
 import struct
+import hashlib
 import argparse
-import shutil
-import subprocess
+import base64
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcu_mod  # noqa: E402
 import lane_smooth_data as LSD  # noqa: E402
 
+CM = "/var/car-menu"
 LIB = "/usr/tesla/UI/lib/libApVizGodot.so.1.0.0"
 ZIP = "/usr/tesla/UI/assets/ap_visualization.zip"
-CA = "/var/car-menu/libApVizGodot.patch"
-CZ = "/var/car-menu/ap_visualization.patch"
-NA = "/var/car-menu/libApVizGodot.new"
-NZ = "/var/car-menu/ap_visualization.new"
+CA = CM + "/libApVizGodot.patch"
+CZ = CM + "/ap_visualization.patch"
+NA = CM + "/libApVizGodot.new"
+NZ = CM + "/ap_visualization.new"
 SVC = "apviz"
 XPIN = mcu_mod.XPIN
 
+PH, CODE, STATE = LSD.PH, LSD.CODE, LSD.STATE
+CODE_SIZE, STATE_SIZE = LSD.CODE_SIZE, LSD.STATE_SIZE
+LIB_NEW_SIZE = CODE + CODE_SIZE          # 2 627 856
+ZIP_NEW_SIZE = 162966704                 # 上游 README 的成品尺寸
+
 ORIG_LIB = "2b302656634bd2acfbfc0e7c4e16c07c253bddf3503e00a7b60e6acda98faa6d"
 ORIG_ZIP = "c87b77f94d0cb5871e52e81ac01ff29b68f5fd1f41a77a7e33fe004ced9eabf0"
+# 上游 README 的成品哈希（对账用：zlib 版本不同会让 zip 字节略有差异，不硬性要求）
+NEW_LIB = "cd80f22434d5922971b8c1aad18a90baf776e4a26618845fba998fe38c0a624b"
+NEW_ZIP = "c03c44875e2a05d2a00d4e99fad0d77129499fb23cba277245d37e66726dacd9"
 
 # 上游 _build_ca.py 的 dd 补丁（文件偏移 + 原字节 + 新字节）
 DDPATCH = [
@@ -61,19 +77,31 @@ DDPATCH = [
     ("33 gate2",     1478749, "7621", "9090"),
 ]
 
-# 上游 smooth.py 的 hook 点（虚拟地址 -> 原字节 -> 代码页符号；最后一项是否 jmp）
+# 上游 smooth.py 的 hook 点（虚拟地址, 原字节, 代码页符号, 是否 jmp, 调用后要补回的
+# 原指令）。weights 那处必须补回 `mov rdi,[r15+0x708]`（reload scene）—— start_frame
+# 返回时 rdi 已被它当临时寄存器用过，不补回去后面那次调用会拿野指针访问内存 → 崩。
 HOOKS = [
-    (0x14b2f0, "415741564155", "draw_frame", True),
+    (0x14b2f0, "415741564155", "draw_frame", True, ""),
     (0x14b50f, "e8bc0ef5ff498bbf08070000c5fa11442478e8ba0ef5ff498bbf08070000c5fa11442454",
-     "weights", False),
-    (0x14b8df, "c5f828d3ffd0", "side", False),
-    (0x14c29a, "c5f828d3ffd0", "side", False),
-    (0x14c0d4, "c5fa7e4c242841ffd3", "ego", False),
-    (0x14c11c, "c5fa7e4c241841ffd3", "ego_right", False),
-    (0x14ca5c, "4c89fe41ffd2", "map_side", False),
-    (0x14cdaf, "4c89fe41ffd2", "map_side", False),
-    (0x1896f0, "488bbe08070000", "gold", False),
-    (0x189792, "c5f8292424", "second", False),
+     "weights", False, "498bbf08070000"),
+    (0x14b8df, "c5f828d3ffd0", "side", False, ""),
+    (0x14c29a, "c5f828d3ffd0", "side", False, ""),
+    (0x14c0d4, "c5fa7e4c242841ffd3", "ego", False, ""),
+    (0x14c11c, "c5fa7e4c241841ffd3", "ego_right", False, ""),
+    (0x14ca5c, "4c89fe41ffd2", "map_side", False, ""),
+    (0x14cdaf, "4c89fe41ffd2", "map_side", False, ""),
+    (0x1896f0, "488bbe08070000", "gold", False, ""),
+    (0x189792, "c5f8292424", "second", False, ""),
+]
+
+# 上游 README 第 5 节的「关键字节」：落位后回读自检
+KEYCHECKS = [
+    (1439984, 12, "b80000803f660f6ec0c39090"),   # #20 showBev
+    (1473216, 5, "c5f857c090"),                 # #24 laneHealth
+    (1607408, 7, "e85e6c0f009090"),             # gold hook
+    (2251260, 6, "909090909090"),               # #32 truck
+    (1478682, 2, "9090"),                       # #33 gate1
+    (1478749, 2, "9090"),                       # #33 gate2
 ]
 
 SHADER_KEY = "shaders/spline_segment.shader"
@@ -88,6 +116,10 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def q(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
 def tunnel_up():
     return mcu_mod.tunnel_up()
 
@@ -96,80 +128,87 @@ def ssh_ok(cmd, timeout=90):
     return mcu_mod.ssh_ok(cmd, timeout)
 
 
-# ---------------------------------------------------------------- 构建（纯本地）
+# ---------------------------------------------------------------- 写入表（纯本地算）
+
+def _records():
+    """[(name, off, old, new)]：先 18 处 dd 补丁，后 10 处 hook，old/new 等长。"""
+    recs = []
+    for name, off, oldhex, newhex in DDPATCH:
+        old, new = bytes.fromhex(oldhex), bytes.fromhex(newhex)
+        if len(old) != len(new):
+            raise ValueError("%s 的 old/new 长度不等" % name)
+        recs.append((name, off, old, new))
+    for va, expect_hex, name, jump, after in HOOKS:
+        src = bytes.fromhex(expect_hex)
+        to = LSD.SYMBOLS[name]
+        dst = (b"\xe9" if jump else b"\xe8") + struct.pack("<i", to - va - 5) + bytes.fromhex(after)
+        if len(dst) > len(src):
+            raise ValueError("hook %s 太长：%d > %d" % (name, len(dst), len(src)))
+        recs.append((name, va - 0x1000, src, dst + b"\x90" * (len(src) - len(dst))))
+    return recs
+
+
+def _elf_writes(head, size):
+    """原版 ELF 头（≥8 KB）+ 文件长度 → 新段表 / 代码页写入 [(off, bytes)]。
+    约束与上游 smooth.py 的 build() 一致，不符就抛错（换固件时不会改坏文件）。"""
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+        raise ValueError("不是 64 位 ELF")
+    e_phoff = struct.unpack_from("<Q", head, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", head, 54)
+    ph = struct.Struct("<IIQQQQQQ")
+    if e_phentsize != ph.size:
+        raise ValueError("e_phentsize=%d 不是预期值" % e_phentsize)
+    if e_phoff + e_phnum * ph.size > len(head):
+        raise ValueError("段表超出已取回的头部（%d 字节）" % len(head))
+    headers = [list(ph.unpack_from(head, e_phoff + i * ph.size)) for i in range(e_phnum)]
+    hsize = (e_phnum + 1) * ph.size
+    if not (size < PH and PH + hsize <= CODE and 0 < STATE_SIZE <= PH - STATE):
+        raise ValueError("段表/代码页布局超出预期（文件 %d 字节）" % size)
+    headers[0][2:7] = [PH, PH, PH, hsize, hsize]
+    rw = [h for h in headers if h[0] == 1][-1]
+    if rw[1] != 6:
+        raise ValueError("最后一个 PT_LOAD 不是 RW")
+    if rw[3] + rw[6] != STATE:
+        raise ValueError("RW 段尾 0x%x 与 .state 0x%x 不符" % (rw[3] + rw[6], STATE))
+    rw[6] += STATE_SIZE
+    headers.append([1, 5, PH, PH, PH, CODE + CODE_SIZE - PH, CODE + CODE_SIZE - PH, 4096])
+    table = b"".join(ph.pack(*h) for h in headers)
+    return [(32, struct.pack("<Q", PH)),
+            (56, struct.pack("<H", e_phnum + 1)),
+            (PH, table),
+            (CODE, LSD.code_bytes())]
+
 
 def build_lib(stock):
-    """原版 libApVizGodot -> SR 增强后的字节。返回 (bytes, log)。"""
+    """原版 libApVizGodot → SR 增强后的字节。返回 (bytes, log)。纯本地，--build 用。"""
     if sha(stock) != ORIG_LIB:
         raise ValueError("原版库哈希不符（需要 2026.26.200.11）：%s" % sha(stock)[:16])
     d = bytearray(stock)
     log = []
-    for name, off, oldhex, newhex in DDPATCH:
-        old = bytes.fromhex(oldhex)
-        new = bytes.fromhex(newhex)
+    for name, off, old, new in _records():
         cur = bytes(d[off:off + len(old)])
         if cur == new:
             log.append("%s 已打过" % name)
             continue
         if cur != old:
             raise ValueError("%s@%d 原字节不符：期望 %s 实得 %s"
-                             % (name, off, oldhex, cur.hex()))
+                             % (name, off, old.hex(), cur.hex()))
         d[off:off + len(new)] = new
         log.append("%s ok" % name)
+    writes = _elf_writes(bytes(d[:8192]), len(d))
+    need = max(o + len(b) for o, b in writes)
+    if len(d) < need:
+        d.extend(bytes(need - len(d)))
+    for o, blob in writes:
+        d[o:o + len(blob)] = blob
+    log.append("代码页 %d 字节；hook %d 处；产物 %d 字节" % (CODE_SIZE, len(HOOKS), len(d)))
+    return bytes(d), log
 
-    code = LSD.code_bytes()
-    if len(code) != LSD.CODE_SIZE:
-        raise ValueError("代码页长度不符")
 
-    # 新段表页 + 代码页（与上游 smooth.py 同一套布局）
-    PH, CODE, STATE = LSD.PH, LSD.CODE, LSD.STATE
-    from elftools.elf.elffile import ELFFile
-    import io
-    elf = ELFFile(io.BytesIO(bytes(d)))
-    ph = struct.Struct("<IIQQQQQQ")
-    headers = [list(ph.unpack_from(bytes(d), elf["e_phoff"] + i * ph.size))
-               for i in range(elf.num_segments())]
-    hsize = (len(headers) + 1) * ph.size
-    if not (len(d) < PH and PH + hsize <= CODE and 0 < LSD.STATE_SIZE <= PH - STATE):
-        raise ValueError("段表/代码页布局超出预期")
-    headers[0][2:7] = [PH, PH, PH, hsize, hsize]
-    rw = [h for h in headers if h[0] == 1][-1]
-    if rw[1] != 6:
-        raise ValueError("最后一个 PT_LOAD 不是 RW")
-    if rw[3] + rw[6] != STATE:
-        raise ValueError("RW 段尾与 .state 地址不符")
-    rw[6] += LSD.STATE_SIZE
-    headers.append([1, 5, PH, PH, PH, CODE + len(code) - PH, CODE + len(code) - PH, 4096])
-    struct.pack_into("<Q", d, 32, PH)
-    struct.pack_into("<H", d, 56, len(headers))
-    d.extend(bytes(PH - len(d)))
-    d.extend(b"".join(ph.pack(*h) for h in headers))
-    d.extend(bytes(CODE - len(d)))
-    d.extend(code)
-
-    def route(va, expect_hex, name, jump):
-        src = bytes.fromhex(expect_hex)
-        off = va - 0x1000
-        if bytes(d[off:off + len(src)]) != src:
-            raise ValueError("hook %s@0x%x 原字节不符：%s" % (name, va, bytes(d[off:off+len(src)]).hex()))
-        to = LSD.SYMBOLS[name]
-        if not (CODE <= to < CODE + len(code)):
-            raise ValueError("符号 %s 不在代码页内" % name)
-        rel = to - va - 5
-        dst = (b"\xe9" if jump else b"\xe8") + struct.pack("<i", rel)
-        d[off:off + len(src)] = dst + b"\x90" * (len(src) - 5)
-
-    for va, expect_hex, name, jump in HOOKS:
-        route(va, expect_hex, name, jump)
-
-    out = bytes(d)
-    log.append("代码页 %d 字节；hook %d 处" % (len(code), len(HOOKS)))
-    return out, log
-
+# ---------------------------------------------------------------- 资源包（纯本地）
 
 def _shading(shader):
     """上游 _build_cz.py 的 shader 改写（原样移植）。"""
-    import re
     begin = shader.index(b"vec3 point(")
     end = shader.index(b"vec3 worldPos", begin)
     new = shader[:begin] + b"""
@@ -229,7 +268,6 @@ void vertex() {
 
 
 def _palette(src, theme):
-    import re
     colors = (("0.03137", "0.70"), ("0", "0.50")) if theme == "day" else \
              (("0.96078", "1"), ("0.85490", "1"))
     text = src.decode()
@@ -242,14 +280,20 @@ def _palette(src, theme):
     return text.replace(", ", ",").replace(" = ", "=").replace("( ", "(").replace(" )", ")").encode()
 
 
+def _zip_transform(name, raw):
+    """按条目名选改写：shader 走 _shading，三套配色走 _palette。"""
+    if name == SHADER_KEY:
+        return _shading(raw)
+    m = re.fullmatch(SKIN_RE, name)
+    if m:
+        return _palette(raw, m.group(1))
+    raise ValueError("不在改动清单里的条目：%s" % name)
+
+
 def build_zip(stock):
-    """原版 ap_visualization.zip -> 改 shader + 三套配色。返回 (bytes, log)。"""
+    """原版 ap_visualization.zip → 改 shader + 三套配色。返回 (bytes, log)。纯本地。"""
     if sha(stock) != ORIG_ZIP:
         raise ValueError("原版 zip 哈希不符（需要 2026.26.200.11）：%s" % sha(stock)[:16])
-    import io
-    import re
-    import zlib
-    import zipfile
     z = zipfile.ZipFile(io.BytesIO(stock))
     test = bytearray(stock)
     pos = z.start_dir
@@ -260,7 +304,7 @@ def build_zip(stock):
         m = re.fullmatch(SKIN_RE, e.filename)
         if e.filename != SHADER_KEY and not m:
             continue
-        new = _shading(z.read(e)) if e.filename == SHADER_KEY else _palette(z.read(e), m.group(1))
+        new = _zip_transform(e.filename, z.read(e))
         changed[e.filename] = new
         off = e.header_offset
         start = off + 30 + sum(struct.unpack_from("<HH", stock, off + 26))
@@ -283,192 +327,451 @@ def build_zip(stock):
     return bytes(test), log
 
 
-# ---------------------------------------------------------------- 车机侧
+# ---------------------------------------------------------------- 车机侧：读
 
-def _probe():
-    """一次 ssh 取回：两个文件的大小/哈希、是否 bind-mount、apviz 状态、xpin。"""
+def _stat_raw():
+    """一次 ssh 拿尺寸 / 哈希 / 挂载 / 服务 / xpin。返回 dict 或 None。"""
     cmds = [
         "echo __B__",
-        'echo "SZ $(stat -c %s {} 2>/dev/null)"'.format(LIB),
-        'echo "SZ2 $(stat -c %s {} 2>/dev/null)"'.format(ZIP),
-        'echo "SH1 $(sha256sum {} 2>/dev/null | cut -d\' \' -f1)"'.format(LIB),
-        'echo "SH2 $(sha256sum {} 2>/dev/null | cut -d\' \' -f1)"'.format(ZIP),
-        'echo "MTA $(awk -v t={} \'$2==t{{print 1}}\' /proc/mounts 2>/dev/null)"'.format(LIB),
-        'echo "MTB $(awk -v t={} \'$2==t{{print 1}}\' /proc/mounts 2>/dev/null)"'.format(ZIP),
-        'echo "SV $(sv status {} 2>/dev/null | head -1)"'.format(SVC),
-        'echo "XP $(cat {} 2>/dev/null || echo NA)"'.format(XPIN),
+        'echo "SZ $(stat -c %s %s 2>/dev/null)"' % (LIB, LIB),
+        'echo "SZ2 $(stat -c %s %s 2>/dev/null)"' % (ZIP, ZIP),
+        'echo "SH1 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % LIB,
+        'echo "SH2 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % ZIP,
+        'echo "MTA $(awk -v t=%s \'$2==t\' /proc/mounts 2>/dev/null | wc -l)"' % LIB,
+        'echo "MTB $(awk -v t=%s \'$2==t\' /proc/mounts 2>/dev/null | wc -l)"' % ZIP,
+        'echo "SV $(sv status %s 2>/dev/null | head -1)"' % SVC,
+        'echo "XP $(cat %s 2>/dev/null || echo NA)"' % XPIN,
         "echo __E__",
     ]
     ok, o, e = ssh_ok("; ".join(cmds), timeout=60)
-    if not ok or "__B__" not in o:
+    if not ok or "__B__" not in (o or ""):
         return None, (e or "无输出")
     body = o.split("__B__", 1)[1].split("__E__", 1)[0]
-    d = {"mta": "", "mtb": ""}
+    d = {}
     for line in body.splitlines():
         line = line.strip()
         if not line or " " not in line:
             continue
         k, _, v = line.partition(" ")
-        if k in ("MTA", "MTB"):
-            d[k.lower()] = v.strip()
-        elif k in ("SZ", "SZ2", "SH1", "SH2", "SV", "XP"):
+        if k in ("SZ", "SZ2", "SH1", "SH2", "MTA", "MTB", "SV", "XP"):
             d[k] = v.strip()
     return d, ""
+
+
+def _read(path, off, length, timeout=300):
+    """读车机上 path 的 [off, off+length)（tail -c +N | head -c M | base64）。"""
+    cmd = "tail -c +%d %s 2>/dev/null | head -c %d | base64 | tr -d '\\n'" % (off + 1, path, length)
+    ok, o, e = ssh_ok(cmd, timeout=timeout)
+    if not ok:
+        return None, (e or "读取失败")
+    try:
+        return base64.b64decode((o or "").strip()), ""
+    except Exception as ex:
+        return None, "base64 解码失败：%s" % ex
+
+
+def _zip_cd():
+    """读 zip 的 EOCD 与中央目录。返回 ({name: dict}, err)。
+    注意 CD 里的相对头偏移只是「CD 内偏移」，写回时要加 cd_off。"""
+    st, err = _stat_raw()
+    if err:
+        return None, err
+    size = int(st.get("SZ2") or 0)
+    if size <= 0:
+        return None, "车机上找不到 %s" % ZIP
+    tlen = min(size, 65557)
+    tail, err = _read(ZIP, size - tlen, tlen)
+    if err:
+        return None, "读 zip 尾部失败：%s" % err
+    i = tail.rfind(b"PK\x05\x06")
+    if i < 0:
+        return None, "找不到 zip EOCD（zip 不是普通格式？）"
+    cd_size, cd_off = struct.unpack_from("<II", tail, i + 12)
+    if cd_size == 0xFFFFFFFF or cd_off == 0xFFFFFFFF:
+        return None, "zip 是 zip64，本工具未支持"
+    if cd_off + cd_size > size:
+        return None, "zip 中央目录越界（%d+%d > %d）" % (cd_off, cd_size, size)
+    cd, err = _read(ZIP, cd_off, cd_size)
+    if err:
+        return None, "读 zip 中央目录失败：%s" % err
+    if len(cd) != cd_size:
+        return None, "中央目录长度不符：%d != %d" % (len(cd), cd_size)
+    out, p = {}, 0
+    while p + 46 <= len(cd) and cd[p:p + 4] == b"PK\x01\x02":
+        (_vm, _vn, flags, method, _mt, _md, crc, csize, usize,
+         nlen, elen, clen, _disk, _ia, _ea, rel) = struct.unpack_from(
+            "<HHHHHHIIIHHHHHII", cd, p + 4)
+        name = cd[p + 46:p + 46 + nlen].decode("utf-8", "replace")
+        out[name] = {"cd": cd_off + p, "lho": rel, "csize": csize, "usize": usize,
+                     "crc": crc, "flags": flags, "method": method, "cd_off": cd_off}
+        p += 46 + nlen + elen + clen
+    if not out:
+        return None, "中央目录里没解析出任何条目"
+    return out, ""
 
 
 def status():
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
-    d, err = _probe()
-    if d is None:
+    st, err = _stat_raw()
+    if st is None:
         return {"ok": False, "msg": "读取车机状态失败：%s" % err}
-    lib_on = d.get("SH1") == ORIG_LIB  # 未挂载时 /usr 原版
+    nl = int(st.get("MTA") or 0)
+    nz = int(st.get("MTB") or 0)
     return {"ok": True, "flags": {
-        "lib_present": bool(d.get("SZ")),
-        "zip_present": bool(d.get("SZ2")),
-        "md_lib": bool(d.get("mta")),
-        "md_zip": bool(d.get("mtb")),
-        "svc": "run:" in (d.get("SV") or ""),
-        "xpin_off": d.get("XP") == "0",
-        "orig_lib_exposed": lib_on,
-    }, "raw": {"lib_sha": (d.get("SH1") or "")[:16], "zip_sha": (d.get("SH2") or "")[:16],
-               "sv": d.get("SV") or ""}}
+        "lib_present": bool(st.get("SZ")),
+        "zip_present": bool(st.get("SZ2")),
+        "md_lib": nl > 0,
+        "md_zip": nz > 0,
+        "svc": "run:" in (st.get("SV") or ""),
+        "xpin_off": st.get("XP") == "0",
+        "orig_lib_exposed": st.get("SH1") == ORIG_LIB,
+        "orig_zip_exposed": st.get("SH2") == ORIG_ZIP,
+    }, "raw": {"lib_sha": (st.get("SH1") or "")[:16],
+               "zip_sha": (st.get("SH2") or "")[:16],
+               "lib_size": st.get("SZ") or "", "zip_size": st.get("SZ2") or "",
+               "layers_lib": nl, "layers_zip": nz,
+               "sv": st.get("SV") or ""}}
 
 
-def _pull(remote, local, timeout=900):
-    args = [mcu_mod._scp_exe(), "-i", mcu_mod.SSH_KEY, "-P", mcu_mod.SSH_PORT,
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + mcu_mod.KNOWN_HOSTS,
-            "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
-            "%s:%s" % (mcu_mod.TARGET, remote), local]
-    try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-        if p.returncode != 0:
-            return "拉取失败：%s" % (p.stderr or "").strip()[-200:]
-        return ""
-    except Exception as e:
-        return "拉取失败：%s" % e
+# ---------------------------------------------------------------- 车机侧：写
+
+def _dd(path, off, blob):
+    b64 = base64.b64encode(blob).decode("ascii")
+    return ("printf '%%s' %s | base64 -d | dd of=%s bs=1 seek=%d conv=notrunc 2>/dev/null"
+            % (q(b64), path, off))
 
 
-def _push(local, remote, timeout=900):
-    args = [mcu_mod._scp_exe(), "-i", mcu_mod.SSH_KEY, "-P", mcu_mod.SSH_PORT,
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + mcu_mod.KNOWN_HOSTS,
-            "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
-            local, "%s:%s" % (mcu_mod.TARGET, remote)]
-    try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-        if p.returncode != 0:
-            return "上传失败：%s" % (p.stderr or "").strip()[-200:]
-        return ""
-    except Exception as e:
-        return "上传失败：%s" % e
+def _run_dd(path, writes, chunk=12000):
+    """把 [(off, blob)] 分批（每批命令行 ≤ chunk 字符）dd 进车机上的 path。"""
+    batches, cur, n = [], [], 0
+    for off, blob in writes:
+        c = _dd(path, off, blob)
+        if cur and n + len(c) > chunk:
+            batches.append("; ".join(cur))
+            cur, n = [], 0
+        cur.append(c)
+        n += len(c)
+    if cur:
+        batches.append("; ".join(cur))
+    for i, line in enumerate(batches):
+        ok, o, e = ssh_ok(line + "; echo __W__", timeout=240)
+        if not ok or "__W__" not in (o or ""):
+            return False, "第 %d/%d 批失败：%s" % (i + 1, len(batches), (e or "无输出")[:160])
+    return True, "%d 批 / %d 处" % (len(batches), len(writes))
+
+
+def _clear_layers():
+    """普通 umount 逐层清 LIB / ZIP 上的绑定层。返回 (层数剩余, lib_sha, zip_sha, err)。"""
+    cmd = ("for t in %s %s; do n=$(awk -v t=$t '$2==t' /proc/mounts | wc -l); "
+           "while [ \"$n\" -gt 0 ]; do umount $t || break; n=$((n-1)); done; done; "
+           "echo LAYERS $(awk -v a=%s -v b=%s '$2==a||$2==b' /proc/mounts | wc -l); "
+           "echo STOCK $(sha256sum %s 2>/dev/null | cut -d' ' -f1) "
+           "$(sha256sum %s 2>/dev/null | cut -d' ' -f1)"
+           % (LIB, ZIP, LIB, ZIP, LIB, ZIP))
+    ok, o, e = ssh_ok(cmd, timeout=180)
+    if not ok:
+        return -1, "", "", (e or "清层失败")[:160]
+    nl, hl, hz = -1, "", ""
+    for line in (o or "").splitlines():
+        p = line.split()
+        if p[:1] == ["LAYERS"] and len(p) >= 2:
+            nl = int(p[1])
+        elif p[:1] == ["STOCK"] and len(p) >= 3:
+            hl, hz = p[1], p[2]
+    return nl, hl, hz, ""
+
+
+def _svc_restart(wait=6):
+    ok, o, e = ssh_ok("sv restart %s 2>/dev/null; sleep %d; sv status %s 2>/dev/null | head -1"
+                      % (SVC, wait, SVC), timeout=120)
+    return ok, (o or e).strip()
+
+
+def _svc_status():
+    ok, o, e = ssh_ok("sv status %s 2>/dev/null | head -1" % SVC, timeout=30)
+    return (o or e).strip()
+
+
+def _sha_of(path):
+    ok, o, e = ssh_ok("sha256sum %s 2>/dev/null | cut -d' ' -f1" % path, timeout=60)
+    return (o or "").strip()
+
+
+def _zip_plan():
+    """读车机 zip 的 4 个目标条目 → 本机改写 → 返回 dd 写入表 [(off, bytes)] 与日志。
+    只搬每个条目的压缩数据（shader ~几 KB，三份 tres 各几百 B）。"""
+    cd, err = _zip_cd()
+    if err:
+        return None, None, err
+    names = [SHADER_KEY] + [n for n in cd if re.fullmatch(SKIN_RE, n)]
+    writes, info = [], []
+    for name in names:
+        e = cd.get(name)
+        if not e:
+            return None, None, "zip 里找不到 %s" % name
+        if e["flags"] & 0x08:
+            return None, None, "%s 带 data descriptor 标志，未支持" % name
+        if e["method"] not in (0, 8):
+            return None, None, "%s 压缩方式 %d 未支持" % (name, e["method"])
+        lho, err = _read(ZIP, e["lho"], 30)
+        if err:
+            return None, None, "读 %s 本地头失败：%s" % (name, err)
+        if len(lho) != 30 or lho[:4] != b"PK\x03\x04":
+            return None, None, "%s 本地头签名不对（lho=%d）" % (name, e["lho"])
+        nlen, elen = struct.unpack_from("<HH", lho, 26)
+        start = e["lho"] + 30 + nlen + elen
+        packed, err = _read(ZIP, start, e["csize"])
+        if err:
+            return None, None, "读 %s 压缩数据失败：%s" % (name, err)
+        if len(packed) != e["csize"]:
+            return None, None, "%s 压缩数据长度不符：%d != %d" % (name, len(packed), e["csize"])
+        try:
+            raw = packed if e["method"] == 0 else zlib.decompress(packed, -15)
+        except Exception as ex:
+            return None, None, "%s 解压失败：%s" % (name, ex)
+        if zlib.crc32(raw) != e["crc"]:
+            return None, None, "%s 原 CRC 不符（读到的数据不对）" % name
+        new = _zip_transform(name, raw)
+        npk = zlib.compress(new, 9)[2:-4]
+        if len(npk) > e["csize"]:
+            return None, None, "%s 压缩后比原版还大（%d > %d）" % (name, len(npk), e["csize"])
+        crc = zlib.crc32(new)
+        writes.append((e["lho"] + 14, struct.pack("<III", crc, len(npk), len(new))))
+        writes.append((e["cd"] + 16, struct.pack("<III", crc, len(npk), len(new))))
+        writes.append((start, npk))
+        info.append("%s %d→%d B" % (name, e["csize"], len(npk)))
+    return writes, info, ""
+
+
+def _keycheck(path=LIB):
+    """回读 6 处关键字节（上游 README 第 5 节）。返回 (ok, [str])。"""
+    cmds = ["echo __K__"]
+    for off, n, _exp in KEYCHECKS:
+        cmds.append("echo K %d $(od -An -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n')"
+                    % (off, off, n, path))
+    cmds.append("echo __E__")
+    ok, o, e = ssh_ok("; ".join(cmds), timeout=60)
+    if not ok or "__K__" not in (o or ""):
+        return False, ["回读失败：%s" % ((e or "无输出")[:120])]
+    body = o.split("__K__", 1)[1].split("__E__", 1)[0]
+    got = {}
+    for line in body.splitlines():
+        p = line.split()
+        if len(p) == 3 and p[0] == "K":
+            got[int(p[1])] = p[2].lower()
+    lines, allok = [], True
+    for off, _n, exp in KEYCHECKS:
+        g = got.get(off, "")
+        good = (g == exp)
+        allok = allok and good
+        lines.append("%s %d %s" % ("ok" if good else "BAD", off, g or "?"))
+    return allok, lines
+
+
+# ---------------------------------------------------------------- 启用 / 回滚
+
+def _fail(steps, msg):
+    return {"ok": False, "msg": msg, "steps": steps}
 
 
 def apply(do_restart=True):
+    """一键启用。**构建全程 apviz 照常跑**，只有最后换挂载那几秒是停的。"""
     if not tunnel_up():
-        return {"ok": False, "msg": "SSH 隧道未连通"}
-    import tempfile
-    tmp = tempfile.mkdtemp(prefix="trs_sr_")
-    lp, zp = os.path.join(tmp, "lib.so"), os.path.join(tmp, "vis.zip")
-    lp2, zp2 = os.path.join(tmp, "lib.new"), os.path.join(tmp, "vis.new")
+        return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
+    steps = []
+
+    def step(name, ok, detail=""):
+        steps.append({"step": name, "ok": bool(ok), "detail": str(detail)[:200]})
+
+    st, err = _stat_raw()
+    if st is None:
+        return _fail(steps, "读取车机状态失败：%s" % err)
+    if not st.get("SZ"):
+        return _fail(steps, "车机上找不到 %s" % LIB)
+    if not st.get("SZ2"):
+        return _fail(steps, "车机上找不到 %s" % ZIP)
+    size = int(st["SZ"])
+    step("读取现状", True, "lib %d B / zip %d B" % (size, int(st["SZ2"])))
+
+    # 1) 清掉旧挂载层（只有真挂过才需要停 apviz）
+    nl = int(st.get("MTA") or 0)
+    nz = int(st.get("MTB") or 0)
+    if nl or nz:
+        ok, det = _svc_restart(wait=2)          # 停 2 秒再清层
+        step("旧挂载在 → 停 apviz 清层", True, det)
+    nl2, hl, hz, cerr = _clear_layers()
+    if cerr:
+        step("清旧挂载", False, cerr)
+        return _fail(steps, "清旧挂载失败：%s" % cerr)
+    step("清旧挂载", True, "剩余层 %d" % nl2)
+    if hl != ORIG_LIB or hz != ORIG_ZIP:
+        step("核对原版哈希", False, "lib %s / zip %s" % (hl[:16], hz[:16]))
+        return _fail(steps, "清完挂载后文件不是原版哈希（lib %s / zip %s）—— 车机上已被改过，"
+                            "先手工核对，本工具不会盲改" % (hl[:16], hz[:16]))
+    step("核对原版哈希", True, "lib / zip 都是原版")
+
+    # 清层后重读尺寸：清层前看到的是被挂载覆盖后的尺寸（上一次已打过补丁的 2,627,856），
+    # 拿它去套原版 ELF 的布局约束必然失败 → 重复点「一键启用」永远过不去。
+    st, err = _stat_raw()
+    if st is None or not st.get("SZ"):
+        return _fail(steps, "重读车机状态失败：%s" % (err or "无尺寸"))
+    size = int(st["SZ"])
+    zip_size0 = int(st.get("SZ2") or 0)
+    step("清层后重读尺寸", True, "lib %d B / zip %d B" % (size, zip_size0))
+
+    # 2) 只读地算写入表：ELF 头 8 KB + zip 中央目录 + 4 个条目
     try:
-        return _apply_inner(tmp, lp, zp, lp2, zp2, do_restart)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _apply_inner(tmp, lp, zp, lp2, zp2, do_restart):
-
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps = [{"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()}]
-    if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
-
-    # 拉原版（先清掉旧挂载，否则拉到的是被覆盖的副本）
-    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; umount %s 2>/dev/null; umount %s 2>/dev/null; "
-                      "echo ok" % (SVC, LIB, ZIP), timeout=90)
-    steps.append({"step": "停 apviz 并卸旧挂载", "ok": ok, "detail": (o or e).strip()[:120]})
-    for local, remote, label in ((lp, LIB, "lib"), (zp, ZIP, "zip")):
-        err = _pull(remote, local)
-        steps.append({"step": "拉取原版 %s" % label, "ok": not err, "detail": err or "ok"})
-        if err:
-            return {"ok": False, "msg": err, "steps": steps}
-
-    try:
-        with open(lp, "rb") as f:
-            lib_new, log1 = build_lib(f.read())
-        with open(zp, "rb") as f:
-            zip_new, log2 = build_zip(f.read())
+        head, herr = _read(LIB, 0, 8192, timeout=120)
+        if herr:
+            step("读取 ELF 头", False, herr)
+            return _fail(steps, "读取 ELF 头失败：%s" % herr)
+        lib_w = _elf_writes(head, size)
     except Exception as ex:
-        return {"ok": False, "msg": "本地构建失败：%s" % ex, "steps": steps}
+        step("解析 ELF 结构", False, ex)
+        return _fail(steps, "ELF 结构不符合预期：%s" % ex)
 
-    with open(lp2, "wb") as f:
-        f.write(lib_new)
-    with open(zp2, "wb") as f:
-        f.write(zip_new)
-    steps.append({"step": "本机构建（lib + zip）", "ok": True,
-                  "detail": "lib %s  zip %s" % (sha(lib_new)[:16], sha(zip_new)[:16])})
+    zw, zinfo, zerr = _zip_plan()
+    if zerr:
+        step("解析 zip 条目", False, zerr)
+        return _fail(steps, "解析 zip 失败：%s" % zerr)
+    step("算写入表", True, "ELF 头 8 KB；zip 4 个条目：%s" % "; ".join(zinfo))
 
-    for local, remote, label in ((lp2, NA, "lib"), (zp2, NZ, "zip")):
-        err = _push(local, remote)
-        steps.append({"step": "上传 %s" % label, "ok": not err, "detail": err or "ok"})
-        if err:
-            return {"ok": False, "msg": err, "steps": steps}
-
-    cmd = ("mv -f %s %s && mv -f %s %s && chmod 644 %s %s && "
-           "mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s && "
-           "mount --bind %s %s && "
-           "printf 'lib=%%s zip=%%s\\n' \"$(sha256sum %s | cut -d' ' -f1)\" "
-           "\"$(sha256sum %s | cut -d' ' -f1)\""
-           % (NA, CA, NZ, CZ, CA, CZ, CA, LIB, LIB, CZ, CZ, LIB, ZIP))
-    ok, o, e = ssh_ok(cmd, timeout=180)
-    steps.append({"step": "落位 + bind-mount", "ok": ok, "detail": (o or e).strip()[-200:]})
+    # 3) 车机上克隆两份副本（拷的是原版，此刻 apviz 还在跑）
+    ok, o, e = ssh_ok("mkdir -p %s; cp -f %s %s && chmod 644 %s && "
+                      "cp -f %s %s && chmod 644 %s && echo COPIED"
+                      % (CM, LIB, NA, NA, ZIP, NZ, NZ), timeout=180)
+    step("车机上克隆副本", ok and "COPIED" in (o or ""), (o or e).strip()[:120])
     if not ok:
-        return {"ok": False, "msg": "落位或挂载失败：%s" % e, "steps": steps}
+        return _fail(steps, "在车机上复制副本失败：%s" % e)
+
+    # 4) 一路 dd：28 处补丁 → 段表 + 代码页 → zip 4 条目
+    pw = [(off, new) for _n, off, _old, new in _records()]
+    ok, det = _run_dd(NA, pw)
+    step("dd 写 %d 处补丁" % len(pw), ok, det)
+    if not ok:
+        return _fail(steps, "写补丁失败：%s" % det)
+
+    ok, det = _run_dd(NA, lib_w)
+    step("dd 写段表 + 代码页", ok, det)
+    if not ok:
+        return _fail(steps, "写段表/代码页失败：%s" % det)
+
+    ok, det = _run_dd(NZ, zw)
+    step("dd 改 zip 4 个条目", ok, det)
+    if not ok:
+        return _fail(steps, "改 zip 条目失败：%s" % det)
+
+    # 5) 校验副本（还没挂上去，apviz 一直没停）
+    ok, o, e = ssh_ok("echo N $(stat -c %%s %s) $(stat -c %%s %s)" % (NA, NZ), timeout=60)
+    p = (o or "").split()
+    if len(p) < 3:
+        step("校验副本尺寸", False, "取不到副本尺寸")
+        return _fail(steps, "取不到副本尺寸")
+    lib_size, zip_size = int(p[1]), int(p[2])
+    if lib_size != LIB_NEW_SIZE or zip_size != ZIP_NEW_SIZE:
+        step("校验副本尺寸", False, "lib %d (期望 %d) / zip %d (期望 %d)"
+             % (lib_size, LIB_NEW_SIZE, zip_size, ZIP_NEW_SIZE))
+        return _fail(steps, "副本尺寸不对：lib %d / zip %d（期望 %d / %d）"
+                           % (lib_size, zip_size, LIB_NEW_SIZE, ZIP_NEW_SIZE))
+    step("校验副本尺寸", True, "lib %d B / zip %d B" % (lib_size, zip_size))
+
+    kc_ok, kc_lines = _keycheck(NA)
+    if not kc_ok:
+        step("副本关键字节自检", False, "; ".join(kc_lines)[:180])
+        return _fail(steps, "副本关键字节自检没过（固件版本不对？）：%s" % "; ".join(kc_lines)[:200])
+    step("副本关键字节自检", True, "6/6 与上游 README 一致")
+
+    # 6) 换挂载：apviz 唯一停着的一段
+    ok, o, e = ssh_ok("mv -f %s %s && mv -f %s %s && chmod 644 %s %s && echo MOVED"
+                      % (NA, CA, NZ, CZ, CA, CZ), timeout=120)
+    step("落位（mv 到 .patch）", ok and "MOVED" in (o or ""), (o or e).strip()[:120])
+    if not ok:
+        return _fail(steps, "落位失败：%s" % e)
+
+    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; "
+                      "mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s && "
+                      "mount --bind %s %s && echo MOUNTED"
+                      % (SVC, CA, LIB, LIB, CZ, ZIP), timeout=120)
+    step("停 apviz → bind-mount", ok and "MOUNTED" in (o or ""), (o or e).strip()[:120])
+    if not ok:
+        _svc_restart(wait=3)        # 挂载挂了也要把 apviz 拉回来，别让画面空着
+        return _fail(steps, "bind-mount 失败（已重新拉起 apviz）：%s" % e)
 
     if do_restart:
-        ok, o, e = ssh_ok("sv restart %s 2>/dev/null; sleep 8; sv status %s 2>/dev/null | head -1"
-                          % (SVC, SVC), timeout=120)
-        steps.append({"step": "重启 apviz", "ok": ok, "detail": (o or e).strip()})
+        ok, det = _svc_restart(wait=6)
+        step("重启 apviz", ok, det)
 
-    st = status()
-    raw = st.get("raw") or {}
-    exp_lib, exp_zip = sha(lib_new)[:16], sha(zip_new)[:16]
+    # 7) 上挂载后回读：哈希 + 关键字节
+    kc_ok, kc_lines = _keycheck()
+    step("上挂载后关键字节自检", kc_ok, "; ".join(kc_lines)[:180])
+    st2, _ = _stat_raw()
+    hl2 = (st2 or {}).get("SH1", "")
+    hz2 = (st2 or {}).get("SH2", "")
+    ca_sha = _sha_of(CA)
+    cz_sha = _sha_of(CZ)
     checks = [
-        {"id": 1, "expect": exp_lib, "got": raw.get("lib_sha", ""),
-         "ok": raw.get("lib_sha", "") == exp_lib},
-        {"id": 2, "expect": exp_zip, "got": raw.get("zip_sha", ""),
-         "ok": raw.get("zip_sha", "") == exp_zip},
+        {"id": 1, "expect": ca_sha[:16], "got": hl2[:16], "ok": hl2 == ca_sha},
+        {"id": 2, "expect": cz_sha[:16], "got": hz2[:16], "ok": hz2 == cz_sha},
     ]
-    good = bool(st.get("ok")) and all(x["ok"] for x in checks)
+    good = bool(kc_ok) and all(x["ok"] for x in checks) and hl2 != ORIG_LIB
     return {"ok": good,
-            "msg": "已启用 SR 显示增强（重启后失效需重跑）" if good
-                   else "挂载后哈希与预期不符，请查看明细",
-            "steps": steps, "checks": checks}
+            "msg": "已启用 SR 显示增强（车机重启后挂载失效，需回本页重跑）" if good
+                   else "挂载后校验不一致，请看明细",
+            "steps": steps, "checks": checks,
+            "note": "lib 新哈希 %s（上游成品 %s）；apviz 现状：%s"
+                    % (ca_sha[:16], NEW_LIB[:16], _svc_status())}
 
 
 def revert():
+    """回到原版：停 apviz → 逐层普通 umount → 删副本 → 起 apviz → 核对原版哈希。"""
     if not tunnel_up():
-        return {"ok": False, "msg": "SSH 隧道未连通"}
+        return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
     steps = []
-    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % SVC, timeout=60)
-    steps.append({"step": "停 apviz", "ok": ok, "detail": (o or e).strip()})
-    for tgt in (LIB, ZIP):
-        ok, o, e = ssh_ok("umount %s 2>&1; umount -l %s 2>/dev/null; echo rc=$?" % (tgt, tgt),
-                          timeout=60)
-        steps.append({"step": "卸载 %s" % tgt.split("/")[-1], "ok": ok, "detail": (o or e).strip()[:120]})
-    ok, o, e = ssh_ok("rm -f %s %s; sv start %s 2>/dev/null; sleep 6; "
-                      "sha256sum %s %s | cut -d' ' -f1" % (CA, CZ, SVC, LIB, ZIP), timeout=120)
-    steps.append({"step": "清理副本并重启 apviz", "ok": ok, "detail": (o or e).strip()[-200:]})
-    return {"ok": True, "msg": "已回到原版 libApVizGodot + ap_visualization", "steps": steps}
 
+    def step(name, ok, detail=""):
+        steps.append({"step": name, "ok": bool(ok), "detail": str(detail)[:200]})
+
+    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo STOPPED" % SVC, timeout=60)
+    step("停 apviz", ok, (o or e).strip()[:80])
+
+    nl, hl, hz, cerr = _clear_layers()
+    if cerr:
+        step("逐层卸载", False, cerr)
+    else:
+        step("逐层卸载", True, "剩余层 %d" % nl)
+
+    ok, o, e = ssh_ok("rm -f %s %s %s %s && echo CLEANED" % (CA, CZ, NA, NZ), timeout=60)
+    step("删除副本", ok and "CLEANED" in (o or ""), (o or e).strip()[:80])
+
+    ok, det = _svc_restart(wait=6)
+    step("起 apviz", ok, det)
+
+    st, _ = _stat_raw()
+    sh1 = (st or {}).get("SH1", "")
+    sh2 = (st or {}).get("SH2", "")
+    good = (sh1 == ORIG_LIB and sh2 == ORIG_ZIP)
+    checks = [
+        {"id": 1, "expect": ORIG_LIB[:16], "got": sh1[:16], "ok": sh1 == ORIG_LIB},
+        {"id": 2, "expect": ORIG_ZIP[:16], "got": sh2[:16], "ok": sh2 == ORIG_ZIP},
+    ]
+    return {"ok": good,
+            "msg": "已回到原版 libApVizGodot + ap_visualization" if good
+                   else "已卸载并重启，但文件哈希不是原版（lib %s / zip %s）—— 请手工核对"
+                        % (sh1[:16], sh2[:16]),
+            "steps": steps, "checks": checks,
+            "note": "apviz 现状：%s" % _svc_status()}
+
+
+# ---------------------------------------------------------------- 入口
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--status", action="store_true")
-    ap.add_argument("--build", action="store_true", help="只本地构建（需 --lib / --zip）")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--revert", action="store_true")
     ap.add_argument("--no-restart", action="store_true")
+    ap.add_argument("--build", action="store_true", help="只本地构建（需 --lib / --zip）")
     ap.add_argument("--lib")
     ap.add_argument("--zip")
     a = ap.parse_args()
@@ -497,7 +800,7 @@ def main():
     if a.revert:
         emit(revert())
         return
-    emit({"ok": False, "msg": "需要 --status / --build / --apply / --revert 之一"})
+    emit({"ok": False, "msg": "需要 --status / --apply / --revert / --build 之一"})
 
 
 if __name__ == "__main__":

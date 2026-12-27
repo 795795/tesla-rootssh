@@ -56,10 +56,13 @@ internal static class PageMcu
 
         // ═══════════════ B. 库补丁组 ═══════════════
         var gb = MakeGroup("B. 库补丁组（GUI / VAPI / Utils + 服务桩）", ref y); Add(gb);
-        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 60 + 6 * 74 + 150 };
+        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 60 + 7 * 74 + 150 };
         gb.Controls.Add(pb);
+        // MakeGroup 默认 330 高只够 3 行（老 bug，5 组时也只显示 3 行）→ 按内容撑开
+        gb.Height = 20 + pb.Height + 12;
+        y += (gb.Height - 330);
 
-        var subB = Ui.Sub1("五组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
+        var subB = Ui.Sub1("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
                          + "每次下发都是绝对目标字节，下发前先核对原版字节，不符即中止。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
 
@@ -278,7 +281,7 @@ internal static class PageMcu
         bSrApply.Click += async (s, e) =>
         {
             SetBusy(bsC, cSpin, true);
-            Show(srOut, "正在从车机拉原版库（约 3 MB）+ 资源包（约 155 MB）并本机构建…，可能要两分钟");
+            Show(srOut, "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒");
             var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply"));
             Show(srOut, Friendly(o));
             SetBusy(bsC, cSpin, false);
@@ -312,6 +315,8 @@ internal static class PageMcu
             "canUpdate 恒返回 0（挡住倒计时与 gostaged），并屏蔽更新弹窗与状态栏更新图标。");
         yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
             "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程。");
+        yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
+            "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
             "把 17 个后台 / 日志 / 直播服务的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }

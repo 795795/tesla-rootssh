@@ -6,8 +6,9 @@
   drivemodes  ZZctines/tesla-infoz-drive-modes-tlssc
   otahide     ZZctines/tesla-infoz-ota-hide
   summon      ZZctines/tesla-infoz-smart-summon-utils
+  fsd         ZZctines/tesla-infoz-fsd-control
 
-五组共用 /var/car-menu/libGUI.patch 等副本，偏移互不重叠：每次下发的都是
+六组共用 /var/car-menu/libGUI.patch 等副本，偏移互不重叠：每次下发的都是
 「绝对目标字节」，启用/回退只改本组的几处，互不影响。
 每处带 old（原版字节）：下发前在副本上核对，不符即中止（固件变了就是不符）。
 """
@@ -102,6 +103,41 @@ GROUPS = [
             {"sub": '智能召唤限值 1000m（2 处 float 写 1000.0f）', "var": 'CG', "off": 47460321, "old": 'c5f857c06685c90f85b2010000c5fa114318', "new": 'c7431800007a449090909090909090909090'},
             {"sub": '智能召唤限值 1000m（2 处 float 写 1000.0f）', "var": 'CG', "off": 47460353, "old": 'c5f857c06685c90f8582010000c5fa11431c', "new": 'c7431c00007a449090909090909090909090'},
             {"sub": '配置变化不自动重启 · libQtCarUtils', "var": 'CU', "off": 4706215, "old": 'e8a474e3ff', "new": 'b801000000'},
+        ],
+    },
+
+    {
+        "id": 'fsd',
+        "title": 'FSD 控制权 / FSD 全能力放开',
+        "desc": 'VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，'
+                '共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、'
+                '驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、'
+                'DAS 全自动驾驶、DAS 全自动驾驶启用。',
+        "patches": [
+            {"sub": 'VehicleUtils::hasFSDControl 恒 true（FSD 控制权）', "var": 'CG', "off": 63995552, "old": '4157415641', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasFSDControl 恒 true（FSD 控制权）', "var": 'CV', "off": 7693984, "old": '4157415641', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::isCarLocalizedToFsdApprovedRegion 恒 true（FSD 批准区域）', "var": 'CG', "off": 63981584, "old": '4155415455', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::isCarLocalizedToFsdApprovedRegion 恒 true（FSD 批准区域）', "var": 'CV', "off": 7680016, "old": '4155415455', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasFsdApp 恒 true（FSD 应用）', "var": 'CG', "off": 63857824, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasFsdApp 恒 true（FSD 应用）', "var": 'CV', "off": 7556256, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::allowFSDControl 恒 true（允许 FSD 控制）', "var": 'CG', "off": 64005184, "old": '4883ec08e8', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::allowFSDControl 恒 true（允许 FSD 控制）', "var": 'CV', "off": 7703616, "old": '4883ec08e8', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::allowAutoEnableFsd 恒 true（允许自动启用 FSD）', "var": 'CG', "off": 63860672, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::allowAutoEnableFsd 恒 true（允许自动启用 FSD）', "var": 'CV', "off": 7559104, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasStartFsdFromPark 恒 true（驻车启动 FSD）', "var": 'CG', "off": 64004080, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasStartFsdFromPark 恒 true（驻车启动 FSD）', "var": 'CV', "off": 7702512, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::startFsdFromFsdPanelEnabled 恒 true（FSD 面板启动）', "var": 'CG', "off": 64004512, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::startFsdFromFsdPanelEnabled 恒 true（FSD 面板启动）', "var": 'CV', "off": 7702944, "old": '4154555348', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::enableStartFsdFromParkPreference 恒 true（驻车启动偏好）', "var": 'CG', "off": 64004352, "old": '4156534883', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::enableStartFsdFromParkPreference 恒 true（驻车启动偏好）', "var": 'CV', "off": 7702784, "old": '4156534883', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasFsdDestinationBehavior 恒 true（FSD 目的地行为）', "var": 'CG', "off": 64004672, "old": '4155415455', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::hasFsdDestinationBehavior 恒 true（FSD 目的地行为）', "var": 'CV', "off": 7703104, "old": '4155415455', "new": 'b001c39090'},
+            {"sub": 'DasUtils::startFsdFromParkEnabled 恒 true（DAS 驻车启动）', "var": 'CG', "off": 47042240, "old": '4155415455', "new": 'b001c39090'},
+            {"sub": 'DasUtils::startFsdFromParkEnabled 恒 true（DAS 驻车启动）', "var": 'CV', "off": 7968896, "old": '4155415455', "new": 'b001c39090'},
+            {"sub": 'DasUtils::hasFullSelfDriving 恒 true（DAS 全自动驾驶）', "var": 'CG', "off": 47040880, "old": '55534883ec', "new": 'b001c39090'},
+            {"sub": 'DasUtils::hasFullSelfDriving 恒 true（DAS 全自动驾驶）', "var": 'CV', "off": 7967536, "old": '55534883ec', "new": 'b001c39090'},
+            {"sub": 'DasUtils::fullSelfDrivingEnabled 恒 true（DAS 全自动驾驶启用）', "var": 'CG', "off": 47041008, "old": '55534883ec', "new": 'b001c39090'},
+            {"sub": 'DasUtils::fullSelfDrivingEnabled 恒 true（DAS 全自动驾驶启用）', "var": 'CV', "off": 7967664, "old": '55534883ec', "new": 'b001c39090'},
         ],
     },
 ]

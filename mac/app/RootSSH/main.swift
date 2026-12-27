@@ -96,7 +96,7 @@ final class Backend: ObservableObject {
     @Published var mcuBusy = false
     @Published var mcuLocateMsg = ""
 
-    // 车机库补丁组（car_patch.py：vent / theater / drivemodes / otahide / summon / noelon）
+    // 车机库补丁组（car_patch.py：vent / theater / drivemodes / otahide / summon / fsd / noelon）
     @Published var cgList: [[String: Any]] = []
     @Published var cgStatus: [String: Any] = [:]
     @Published var cgMsg = "点「读取现状」查看各组补丁状态"
@@ -519,7 +519,7 @@ extension Backend {
     }
 }
 
-// MARK: - 库补丁组（vent / theater / drivemodes / otahide / summon / noelon）
+// MARK: - 库补丁组（vent / theater / drivemodes / otahide / summon / fsd / noelon）
 extension Backend {
     /// --list：组清单（id / title / desc / kind）
     func cgLoadList() async {
@@ -591,7 +591,7 @@ extension Backend {
 
     func srApply() async {
         srBusy = true
-        srMsg = "正在从车机拉原版库（约 3 MB）+ 资源包（约 155 MB）并本机构建…，可能要两分钟"
+        srMsg = "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒"
         defer { srBusy = false }
         let (_, o) = await pyScript("sr_enhance.py", ["--apply"])
         srMsg = Backend.mcuFriendly(o)
@@ -1325,7 +1325,7 @@ struct MCUView: View {
                 // ───────────────────────── B. 库补丁组
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("五组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），"
+                        Text("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），"
                              + "所以各自启用 / 回滚互不影响；每次下发都是绝对目标字节，"
                              + "下发前先核对原版字节，不符即中止。")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1392,7 +1392,8 @@ struct MCUView: View {
                         Text("原理：libApVizGodot 打 18 处 dd 补丁 + 注入 lane_smooth 代码页"
                              + "（车道灰底稳定、标线平滑淡入淡出），资源包 ap_visualization.zip "
                              + "改 shader 与三套配色（Type 4 横线修正）。上游只发脚本不发产物，"
-                             + "所以本机从车机拉原版文件现场构建（代码页已内置，无需工具链）。")
+                             + "所以在车机上原地构建（只回传几十 KB，不搬 155 MB 资源包）。"
+                             + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
