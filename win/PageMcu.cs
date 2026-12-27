@@ -128,15 +128,27 @@ internal static class PageMcu
         var pc = new Panel { Location = new Point(8, 20), Width = 1060, Height = 260 };
         gc.Controls.Add(pc);
 
-        var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 注入 lane_smooth 代码页（车道灰底稳定、"
+        var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
-                         + "上游只发脚本不发产物，所以本机从车机拉原版文件现场构建（代码页已内置，无需工具链）。");
+                         + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
+                         + "仅最后换挂载那几秒是停的。路口鸟瞰另打 3 块代码（0x141b10 决策块 + 两处跳板）。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
 
         var sLib = Chip("lib 已挂载", 0, 40); pc.Controls.Add(sLib);
         var sZip = Chip("zip 已挂载", 110, 40); pc.Controls.Add(sZip);
         var sSvc = Chip("apviz 运行中", 220, 40); pc.Controls.Add(sSvc);
         var sXpin = Chip("xpin 已关", 340, 40); pc.Controls.Add(sXpin);
+        var sJunc = Chip("路口鸟瞰", 460, 40); pc.Controls.Add(sJunc);
+
+        var sideLabel = Ui.Text("路口鸟瞰门限"); sideLabel.Location = new Point(560, 40); pc.Controls.Add(sideLabel);
+        var sideBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130,
+            Location = new Point(664, 38), BackColor = Color.FromArgb(58, 60, 66), ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat };
+        sideBox.Items.AddRange(new object[] { "关闭", "≥ 2 条", "≥ 3 条" });
+        sideBox.SelectedIndex = 1;
+        pc.Controls.Add(sideBox);
+        var sideHint = Ui.Sub1("左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）");
+        sideHint.Location = new Point(560, 70); pc.Controls.Add(sideHint);
 
         var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, 78); pc.Controls.Add(bSrRefresh);
         var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, 78); pc.Controls.Add(bSrApply);
@@ -273,6 +285,7 @@ internal static class PageMcu
                 ChipSet(sZip, "zip 已挂载", flags.GetValueOrDefault("md_zip"));
                 ChipSet(sSvc, "apviz 运行中", flags.GetValueOrDefault("svc"));
                 ChipSet(sXpin, "xpin 已关", flags.GetValueOrDefault("xpin_off"));
+                ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
             }
             SetBusy(bsC, cSpin, false);
         }
@@ -282,7 +295,9 @@ internal static class PageMcu
         {
             SetBusy(bsC, cSpin, true);
             Show(srOut, "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒");
-            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply"));
+            int side = sideBox.SelectedIndex;   // 0 关闭 / 1 → 2 / 2 → 3
+            side = side == 0 ? 0 : side + 1;
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply --side " + side));
             Show(srOut, Friendly(o));
             SetBusy(bsC, cSpin, false);
             RefreshSr();

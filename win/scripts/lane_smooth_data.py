@@ -134,3 +134,40 @@ def code_bytes():
     import base64
     return base64.b64decode(CODE_B64)
 
+
+# ── 路口鸟瞰（上游 junction_camera.py，keystone 汇编后固化；运行时不需要 keystone）
+# 0x141b10 的 129 字节决策块 + 0x142992 / 0x14193b 两处跳板；原版校验区
+# 0x140540..0x141caf 的 SHA 取自上游 CAMERA_HASH。side_min = 左右车道数之和的门限
+# （2 或 3），只改代码块里 cmp dword [rax+0x2c84], N 的那一个立即数字节。
+JUNC_HASH = "c632c862d35a48efeb0a9647298362e4e56553e7729424da1aba32e068a5bfc8"
+JUNC_LO, JUNC_HI = 0x140540, 0x141caf
+JUNC_VA = 0x141b10
+JUNC_IMM = 22
+JUNC_CODE_B64 = (
+    "w0HGhWIbAAAASIuDCAcAAIO4hCwAAAJ8M8X6EIAoLAAAxfBXycX4LsF2IboAAMhBxfluysX4LsFz"
+    "EkHGhWIbAAABvhMAAADpnQkAAIA9RtcPAADpMQ4AAEGA/AEPhB/6//+DvWz///8TD4QS+v//g7to"
+    "GwAAEw+EBfr//+m0/f//"
+)
+JUNC_TRAMPOLINES = [
+    (0x142992, "e97af1ffff9090"),
+    (0x14193b, "e9280200009090909090"),
+]
+JUNC_NEW_SHA = "abfd2767deb40648d5a44ca13d1edcb7cdd85c99d646232eb8528c27f71dba72"
+
+
+def junc_code(side_min=2):
+    """路口鸟瞰决策块字节（side_min=2/3 只改立即数字节）。"""
+    import base64
+    if side_min not in (2, 3):
+        raise ValueError("side_min 只能是 2 或 3")
+    b = bytearray(base64.b64decode(JUNC_CODE_B64))
+    b[JUNC_IMM] = side_min
+    return bytes(b)
+
+
+def junc_writes(side_min=2):
+    """[(file_off, bytes)]：三块写入（file_off = va - 0x1000）。"""
+    out = [(JUNC_VA - 0x1000, junc_code(side_min))]
+    for va, hexb in JUNC_TRAMPOLINES:
+        out.append((va - 0x1000, bytes.fromhex(hexb)))
+    return out

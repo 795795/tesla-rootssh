@@ -107,6 +107,7 @@ final class Backend: ObservableObject {
     @Published var srStatus: [String: Any] = [:]
     @Published var srMsg = "点「读取现状」查看 SR 增强状态"
     @Published var srBusy = false
+    @Published var srSide = 2          // 路口鸟瞰门限：0 关 / 2 / 3
 
     private var agentProc: Process?
     private var revProc: Process?
@@ -593,7 +594,7 @@ extension Backend {
         srBusy = true
         srMsg = "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒"
         defer { srBusy = false }
-        let (_, o) = await pyScript("sr_enhance.py", ["--apply"])
+        let (_, o) = await pyScript("sr_enhance.py", ["--apply", "--side", String(srSide)])
         srMsg = Backend.mcuFriendly(o)
         await srRefresh()
     }
@@ -1389,11 +1390,13 @@ struct MCUView: View {
                 // ───────────────────────── C. SR 显示增强
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("原理：libApVizGodot 打 18 处 dd 补丁 + 注入 lane_smooth 代码页"
+                        Text("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页"
                              + "（车道灰底稳定、标线平滑淡入淡出），资源包 ap_visualization.zip "
                              + "改 shader 与三套配色（Type 4 横线修正）。上游只发脚本不发产物，"
                              + "所以在车机上原地构建（只回传几十 KB，不搬 155 MB 资源包）。"
-                             + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。")
+                             + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。"
+                             + "路口鸟瞰：另打 3 块代码（0x141b10 决策块 + 两处跳板），"
+                             + "左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
@@ -1401,11 +1404,20 @@ struct MCUView: View {
                             chip(srFlags["md_zip"] as? Bool ?? false, "zip 已挂载")
                             chip(srFlags["svc"] as? Bool ?? false, "apviz 运行中")
                             chip(srFlags["xpin_off"] as? Bool ?? false, "xpin 已关")
+                            chip(srFlags["junc"] as? Bool ?? false, "路口鸟瞰")
                             Spacer()
                             Button { Task { await backend.srRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
                             }.disabled(backend.srBusy || !backend.tunnelUp)
                         }
+
+                        Picker("路口鸟瞰门限（左右车道数之和）", selection: $backend.srSide) {
+                            Text("关闭").tag(0)
+                            Text("≥ 2 条").tag(2)
+                            Text("≥ 3 条").tag(3)
+                        }
+                        .pickerStyle(.segmented).frame(maxWidth: 420)
+                        .help("左右车道数之和达到该值、且停止线距离在 0~25 m 时，自动切 SR 鸟瞰视角")
 
                         HStack(spacing: 10) {
                             Button { Task { await backend.srApply() } } label: {
@@ -1445,7 +1457,28 @@ struct MCUView: View {
             if backend.mcuStatus.isEmpty { Task { await backend.mcuRefresh() } }
             if backend.cgList.isEmpty { Task { await backend.cgRefresh() } }
             if backend.srStatus.isEmpty { Task { await backend.srRefresh() } }
+            // ROOTSSH_SCROLL=bottom：截图调试用，滚到底（都是 C 区）
+            if ProcessInfo.processInfo.environment["ROOTSSH_SCROLL"] == "bottom" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    for w in NSApp.windows {
+                        for sv in Self._scrollViews(w.contentView) {
+                            let maxY = sv.documentView?.frame.height ?? 0
+                            sv.contentView.scroll(to: NSPoint(x: 0, y: max(0, maxY - sv.bounds.height)))
+                            sv.reflectScrolledClipView(sv.contentView)
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// SwiftUI 的 ScrollView 在 AppKit 里就是 NSScrollView，递归找出来。
+    private static func _scrollViews(_ v: NSView?) -> [NSScrollView] {
+        guard let v = v else { return [] }
+        var out: [NSScrollView] = []
+        if let sv = v as? NSScrollView { out.append(sv) }
+        for c in v.subviews { out += _scrollViews(c) }
+        return out
     }
 }
 

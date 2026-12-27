@@ -104,6 +104,22 @@ KEYCHECKS = [
     (1478749, 2, "9090"),                       # #33 gate2
 ]
 
+# 路口鸟瞰（side_min=2/3）的 4 处关键字节：决策块头、决策块里的立即数、两处跳板
+JUNC_KEYHEAD = "c341c685621b0000"
+
+
+def _keylist(side=2):
+    """基础 6 处 + 路口鸟瞰 4 处（side=0 时不含）。"""
+    ks = list(KEYCHECKS)
+    if side:
+        off = LSD.JUNC_VA - 0x1000
+        ks += [(off, 8, JUNC_KEYHEAD),
+               (off + LSD.JUNC_IMM, 1, "%02x" % side),
+               (0x141992, 3, "e97af1"),
+               (0x14093b, 5, "e928020000")]
+    return ks
+
+
 SHADER_KEY = "shaders/spline_segment.shader"
 SKIN_RE = r"skins/m3_(day|night|daydark)_colors\.tres"
 
@@ -179,10 +195,18 @@ def _elf_writes(head, size):
             (CODE, LSD.code_bytes())]
 
 
-def build_lib(stock):
-    """原版 libApVizGodot → SR 增强后的字节。返回 (bytes, log)。纯本地，--build 用。"""
+def _junc_check_region(buf):
+    """原版相机区（0x140540..0x141caf）哈希必须等于上游 CAMERA_HASH。buf 是整库或该区字节。"""
+    return sha(buf) == LSD.JUNC_HASH
+
+
+def build_lib(stock, side=2):
+    """原版 libApVizGodot → SR 增强后的字节（side=0 不含路口鸟瞰）。返回 (bytes, log)。"""
     if sha(stock) != ORIG_LIB:
         raise ValueError("原版库哈希不符（需要 2026.26.200.11）：%s" % sha(stock)[:16])
+    lo, hi = LSD.JUNC_LO, LSD.JUNC_HI   # 上游是对字节数组切片：这是文件偏移，不减 0x1000
+    if not _junc_check_region(stock[lo:hi]):
+        raise ValueError("原版相机区哈希不符（固件版本不对？）：%s" % sha(stock[lo:hi])[:16])
     d = bytearray(stock)
     log = []
     for name, off, old, new in _records():
@@ -201,6 +225,10 @@ def build_lib(stock):
         d.extend(bytes(need - len(d)))
     for o, blob in writes:
         d[o:o + len(blob)] = blob
+    if side:
+        for off, blob in LSD.junc_writes(side):
+            d[off:off + len(blob)] = blob
+        log.append("路口鸟瞰 side_min=%d（3 块）" % side)
     log.append("代码页 %d 字节；hook %d 处；产物 %d 字节" % (CODE_SIZE, len(HOOKS), len(d)))
     return bytes(d), log
 
@@ -329,6 +357,33 @@ def build_zip(stock):
 
 # ---------------------------------------------------------------- 车机侧：读
 
+def _junc_state():
+    """读决策块前 23 字节 + 两处跳板，判断路口鸟瞰是否打上（返回 (0/2/3, 原始串)）。"""
+    cmd = ("echo __J__; echo J0 $(od -An -tx1 -j %d -N 23 %s 2>/dev/null | tr -d ' \\n'); "
+           "echo J1 $(od -An -tx1 -j %d -N 7 %s 2>/dev/null | tr -d ' \\n'); "
+           "echo J2 $(od -An -tx1 -j %d -N 10 %s 2>/dev/null | tr -d ' \\n'); echo __E__"
+           % (LSD.JUNC_VA - 0x1000, LIB, 0x141992, LIB, 0x14093b, LIB))
+    ok, o, e = ssh_ok(cmd, timeout=60)
+    if not ok or "__J__" not in (o or ""):
+        return 0, ""
+    body = o.split("__J__", 1)[1].split("__E__", 1)[0]
+    d = {}
+    for line in body.splitlines():
+        p = line.split()
+        if len(p) == 2 and p[0] in ("J0", "J1", "J2"):
+            d[p[0]] = p[1].lower()
+    j0 = d.get("J0", "")
+    if not j0.startswith(JUNC_KEYHEAD) or len(j0) < 2 * (LSD.JUNC_IMM + 1):
+        return 0, j0
+    if d.get("J1", "")[:6] != "e97af1" or d.get("J2", "")[:10] != "e928020000":
+        return 0, j0
+    try:
+        sm = int(j0[2 * LSD.JUNC_IMM:2 * LSD.JUNC_IMM + 2], 16)
+    except ValueError:
+        return 0, j0
+    return (sm if sm in (2, 3) else 0), j0
+
+
 def _stat_raw():
     """一次 ssh 拿尺寸 / 哈希 / 挂载 / 服务 / xpin。返回 dict 或 None。"""
     cmds = [
@@ -418,6 +473,7 @@ def status():
         return {"ok": False, "msg": "读取车机状态失败：%s" % err}
     nl = int(st.get("MTA") or 0)
     nz = int(st.get("MTB") or 0)
+    jside, _jraw = _junc_state()
     return {"ok": True, "flags": {
         "lib_present": bool(st.get("SZ")),
         "zip_present": bool(st.get("SZ2")),
@@ -427,7 +483,9 @@ def status():
         "xpin_off": st.get("XP") == "0",
         "orig_lib_exposed": st.get("SH1") == ORIG_LIB,
         "orig_zip_exposed": st.get("SH2") == ORIG_ZIP,
+        "junc": jside in (2, 3),
     }, "raw": {"lib_sha": (st.get("SH1") or "")[:16],
+               "junc_side": jside,
                "zip_sha": (st.get("SH2") or "")[:16],
                "lib_size": st.get("SZ") or "", "zip_size": st.get("SZ2") or "",
                "layers_lib": nl, "layers_zip": nz,
@@ -544,10 +602,11 @@ def _zip_plan():
     return writes, info, ""
 
 
-def _keycheck(path=LIB):
-    """回读 6 处关键字节（上游 README 第 5 节）。返回 (ok, [str])。"""
+def _keycheck(path=LIB, side=0):
+    """回读关键字节（上游 README 第 5 节 6 处 + 路口鸟瞰 4 处）。返回 (ok, [str])。"""
+    keys = _keylist(side)
     cmds = ["echo __K__"]
-    for off, n, _exp in KEYCHECKS:
+    for off, n, _exp in keys:
         cmds.append("echo K %d $(od -An -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n')"
                     % (off, off, n, path))
     cmds.append("echo __E__")
@@ -561,7 +620,7 @@ def _keycheck(path=LIB):
         if len(p) == 3 and p[0] == "K":
             got[int(p[1])] = p[2].lower()
     lines, allok = [], True
-    for off, _n, exp in KEYCHECKS:
+    for off, _n, exp in keys:
         g = got.get(off, "")
         good = (g == exp)
         allok = allok and good
@@ -575,8 +634,9 @@ def _fail(steps, msg):
     return {"ok": False, "msg": msg, "steps": steps}
 
 
-def apply(do_restart=True):
-    """一键启用。**构建全程 apviz 照常跑**，只有最后换挂载那几秒是停的。"""
+def apply(do_restart=True, side=2):
+    """一键启用。**构建全程 apviz 照常跑**，只有最后换挂载那几秒是停的。
+    side = 路口鸟瞰门限（左右车道数之和 2 或 3）；0 = 不开路口鸟瞰。"""
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
     steps = []
@@ -631,6 +691,19 @@ def apply(do_restart=True):
         step("解析 ELF 结构", False, ex)
         return _fail(steps, "ELF 结构不符合预期：%s" % ex)
 
+    # 路口鸟瞰要改相机区（0x140540..0x141caf）——先回读这一小段（约 6 KB）核对
+    # 上游 CAMERA_HASH，不吻合就说明固件版本不对，此时还没动任何字节。
+    if side:
+        cam, cerr = _read(LIB, LSD.JUNC_LO, LSD.JUNC_HI - LSD.JUNC_LO, timeout=120)
+        if cerr:
+            step("回读相机区", False, cerr)
+            return _fail(steps, "回读相机区失败：%s" % cerr)
+        if len(cam) != LSD.JUNC_HI - LSD.JUNC_LO or not _junc_check_region(cam):
+            step("核对相机区哈希", False, sha(cam)[:16] if cam else "空")
+            return _fail(steps, "相机区哈希不符（期望 %s，实得 %s）—— 固件版本不对，未改任何字节"
+                                % (LSD.JUNC_HASH[:16], (sha(cam)[:16] if cam else "空")))
+        step("核对相机区哈希", True, "6 KB 与上游 CAMERA_HASH 一致")
+
     zw, zinfo, zerr = _zip_plan()
     if zerr:
         step("解析 zip 条目", False, zerr)
@@ -657,6 +730,13 @@ def apply(do_restart=True):
     if not ok:
         return _fail(steps, "写段表/代码页失败：%s" % det)
 
+    if side:
+        jw = LSD.junc_writes(side)
+        ok, det = _run_dd(NA, jw)
+        step("dd 写路口鸟瞰 %d 块（side≥%d）" % (len(jw), side), ok, det)
+        if not ok:
+            return _fail(steps, "写路口鸟瞰失败：%s" % det)
+
     ok, det = _run_dd(NZ, zw)
     step("dd 改 zip 4 个条目", ok, det)
     if not ok:
@@ -676,11 +756,11 @@ def apply(do_restart=True):
                            % (lib_size, zip_size, LIB_NEW_SIZE, ZIP_NEW_SIZE))
     step("校验副本尺寸", True, "lib %d B / zip %d B" % (lib_size, zip_size))
 
-    kc_ok, kc_lines = _keycheck(NA)
+    kc_ok, kc_lines = _keycheck(NA, side)
     if not kc_ok:
         step("副本关键字节自检", False, "; ".join(kc_lines)[:180])
         return _fail(steps, "副本关键字节自检没过（固件版本不对？）：%s" % "; ".join(kc_lines)[:200])
-    step("副本关键字节自检", True, "6/6 与上游 README 一致")
+    step("副本关键字节自检", True, "%d/%d 与上游一致%s" % (len(kc_lines), len(kc_lines), "（含路口鸟瞰 side≥%d）" % side if side else ""))
 
     # 6) 换挂载：apviz 唯一停着的一段
     ok, o, e = ssh_ok("mv -f %s %s && mv -f %s %s && chmod 644 %s %s && echo MOVED"
@@ -703,7 +783,7 @@ def apply(do_restart=True):
         step("重启 apviz", ok, det)
 
     # 7) 上挂载后回读：哈希 + 关键字节
-    kc_ok, kc_lines = _keycheck()
+    kc_ok, kc_lines = _keycheck(LIB, side)
     step("上挂载后关键字节自检", kc_ok, "; ".join(kc_lines)[:180])
     st2, _ = _stat_raw()
     hl2 = (st2 or {}).get("SH1", "")
@@ -774,6 +854,8 @@ def main():
     ap.add_argument("--build", action="store_true", help="只本地构建（需 --lib / --zip）")
     ap.add_argument("--lib")
     ap.add_argument("--zip")
+    ap.add_argument("--side", type=int, default=2, choices=(0, 2, 3),
+                    help="路口鸟瞰门限：左右车道数之和 ≥ N（默认 2；0 = 不开）")
     a = ap.parse_args()
 
     if a.status:
@@ -785,7 +867,7 @@ def main():
             return
         try:
             with open(a.lib, "rb") as f:
-                ln, l1 = build_lib(f.read())
+                ln, l1 = build_lib(f.read(), side=a.side)
             with open(a.zip, "rb") as f:
                 zn, l2 = build_zip(f.read())
         except Exception as ex:
@@ -795,7 +877,7 @@ def main():
               "lib_size": len(ln), "zip_size": len(zn), "log": l1 + l2})
         return
     if a.apply:
-        emit(apply(do_restart=not a.no_restart))
+        emit(apply(do_restart=not a.no_restart, side=a.side))
         return
     if a.revert:
         emit(revert())
