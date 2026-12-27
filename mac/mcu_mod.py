@@ -18,6 +18,7 @@ import os
 import sys
 import json
 import subprocess
+import tempfile
 import argparse
 from datetime import datetime
 
@@ -25,6 +26,28 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
 SSH_PORT = "2200"
 TARGET = "root@127.0.0.1"
+
+# Windows 的 OpenSSH 没有 /dev/null，用 NUL
+KNOWN_HOSTS = "NUL" if os.name == "nt" else "/dev/null"
+
+
+def _ssh_exe():
+    """Windows 自带 OpenSSH 在 System32\\OpenSSH；macOS/Linux 直接用 PATH 里的 ssh。"""
+    if os.name == "nt":
+        p = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                         "System32", "OpenSSH", "ssh.exe")
+        if os.path.exists(p):
+            return p
+    return "ssh"
+
+
+def _scp_exe():
+    if os.name == "nt":
+        p = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                         "System32", "OpenSSH", "scp.exe")
+        if os.path.exists(p):
+            return p
+    return "scp"
 
 BINPATH = "/usr/tesla/UI/bin/QtCarServer"
 PATCHED = "/tmp/QtCarServer.patched"
@@ -48,8 +71,8 @@ def emit(o):
 
 
 def ssh(cmd, timeout=90):
-    args = ["ssh", "-i", SSH_KEY, "-p", SSH_PORT,
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    args = [_ssh_exe(), "-i", SSH_KEY, "-p", SSH_PORT,
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
             TARGET, cmd]
     try:
@@ -228,14 +251,20 @@ def revert():
 
 def locate(binpath):
     """调用 qtcarserver.py 做本地定位。"""
-    py = sys.executable or "python3"
+    py = sys.executable or "python"
     tool = os.path.join(ROOT, "qtcarserver.py")
     try:
         p = subprocess.run([py, tool, "--bin", binpath],
                            capture_output=True, text=True, timeout=120)
+        out = (p.stdout or "").strip()
         if p.returncode != 0:
-            return {"ok": False, "msg": (p.stderr or p.stdout).strip()[-500:]}
-        return json.loads(p.stdout.strip())
+            err = (p.stderr or out).strip()[-600:]
+            if "capstone" in err or "elftools" in err:
+                err += "\n提示：定位需要 capstone + pyelftools，执行 pip install capstone pyelftools"
+            return {"ok": False, "msg": err}
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return {"ok": False, "msg": "定位工具输出无法解析：%s" % (p.stdout or "")[:300]}
     except Exception as e:
         return {"ok": False, "msg": "定位工具执行失败：%s" % e}
 
@@ -244,9 +273,9 @@ def pull_bin():
     """从车机拉 QtCarServer 到本机临时目录。"""
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通"}
-    dst = os.path.join("/tmp", "QtCarServer")
-    args = ["scp", "-i", SSH_KEY, "-P", SSH_PORT,
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    dst = os.path.join(tempfile.gettempdir(), "QtCarServer")
+    args = [_scp_exe(), "-i", SSH_KEY, "-P", SSH_PORT,
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
             "%s:%s" % (TARGET, BINPATH), dst]
     try:

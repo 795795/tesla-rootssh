@@ -169,6 +169,7 @@ sudo .venv/bin/python make_usb.py --device /dev/rdiskN --yes --ips "192.168.x.y"
 | **④ 文件管理** | `ls -la` 浏览、编辑保存（自动生成 `.bak`）、还原 `.bak`、上传 / 下载（scp 走 :2200） |
 | **⑤ AI 帮改** | 填你自己的 OpenAI 兼容中转地址 / Key / 模型；AI **只从内置候选里选**可改项，写入仍走车机 `sdv` 并回读校验 |
 | **⑥ 远程哨兵回放** | 让中国区车机在官方 App 里显示「行车记录仪查看器」：patch `QtCarServer` 三处字节绕过 CN 判断、关 xpin 后 bind-mount、建 `dashcam-server` 远程录像标志文件。支持读取现状 / 一键启用 / 回滚，以及换固件后自动重新定位偏移（`qtcarserver.py`，capstone + pyelftools） |
+| **⑥ 远程哨兵回放** | 让中国区车机在官方 App 里显示「行车记录仪查看器」：patch `QtCarServer` 三处字节绕过 CN 判断、关 xpin 后 bind-mount、建 `dashcam-server` 远程录像标志文件。支持读取现状 / 一键启用 / 回滚，以及换固件后自动重新定位偏移（`qtcarserver.py`，capstone + pyelftools） |
 
 `catalog.tsv` 格式：`键名 \t 类型 \t 模块 \t 中文说明 \t 默认值 \t ...`（320 项，可自行扩充）。
 
@@ -186,6 +187,14 @@ dotnet publish -c Release -r win-x64 -p:EnableWindowsTargeting=true
 ```
 
 `scripts/runtime/`（内嵌 Python 3.13 + asyncssh）不进版本库，需自行准备：把便携版 Python 放进 `scripts/runtime/`，保证 `runtime/python.exe` 存在。没有内嵌 runtime 时会回落到系统 `python`。
+
+⑥ 页的「定位偏移」用 `qtcarserver.py` 反汇编 `QtCarServer` 重新算补丁偏移，需要 `capstone` + `pyelftools`：
+
+```powershell
+scripts\runtime\python.exe -m pip install capstone pyelftools
+```
+
+没装也能用——三处偏移会回落到内置表（仅适用固件 `2026.26.200.11`），但换固件后必须装依赖重新定位。
 
 ### macOS
 
