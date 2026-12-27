@@ -38,7 +38,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 5. `revwatch.sh` 用 `ssh -R` 把车机 `127.0.0.1:2222` 反向映射到电脑的 `127.0.0.1:2200`
 6. 电脑 `ssh -i id_tesla -p 2200 root@127.0.0.1` → 车机 root shell
 
-隧道建立后，图形界面提供**配置开关表**（读车机 `ldvs` 配置、改值、回读校验）、**自定义命令**、**文件管理**（浏览 / 编辑 / 上传 / 下载，保存前自动 `.bak`）、**AI 帮改**（用你自己的 OpenAI 兼容中转，让 AI 从内置候选里挑要改的项）、**远程哨兵回放**（patch `QtCarServer` 绕过中国区限制，让官方 App 显示行车记录仪查看器）。
+隧道建立后，图形界面提供**配置开关表**（读车机 `ldvs` 配置、改值、回读校验）、**自定义命令**、**文件管理**（浏览 / 编辑 / 上传 / 下载，保存前自动 `.bak`）、**AI 帮改**（用你自己的 OpenAI 兼容中转，让 AI 从内置候选里挑要改的项）、**车机补丁**（哨兵回放 / 库补丁组 / SR 显示增强）。
 
 ---
 
@@ -168,8 +168,7 @@ sudo .venv/bin/python make_usb.py --device /dev/rdiskN --yes --ips "192.168.x.y"
 | **③ 自定义命令** | 单行 Linux 命令通过 SSH 在车机执行，输出/报错实时显示，支持历史（↑↓）、停止、清屏 |
 | **④ 文件管理** | `ls -la` 浏览、编辑保存（自动生成 `.bak`）、还原 `.bak`、上传 / 下载（scp 走 :2200） |
 | **⑤ AI 帮改** | 填你自己的 OpenAI 兼容中转地址 / Key / 模型；AI **只从内置候选里选**可改项，写入仍走车机 `sdv` 并回读校验 |
-| **⑥ 远程哨兵回放** | 让中国区车机在官方 App 里显示「行车记录仪查看器」：patch `QtCarServer` 三处字节绕过 CN 判断、关 xpin 后 bind-mount、建 `dashcam-server` 远程录像标志文件。支持读取现状 / 一键启用 / 回滚，以及换固件后自动重新定位偏移（`qtcarserver.py`，capstone + pyelftools） |
-| **⑥ 远程哨兵回放** | 让中国区车机在官方 App 里显示「行车记录仪查看器」：patch `QtCarServer` 三处字节绕过 CN 判断、关 xpin 后 bind-mount、建 `dashcam-server` 远程录像标志文件。支持读取现状 / 一键启用 / 回滚，以及换固件后自动重新定位偏移（`qtcarserver.py`，capstone + pyelftools） |
+| **⑥ 车机补丁** | 三类补丁，都是「改组 / 原版二进制 → bind-mount 覆盖 → 重启服务」，不改 `/usr` 原件，车机重启后失效需重跑。**A 哨兵回放**：patch `QtCarServer` 三处字节绕过 CN 判断、建 `dashcam-server` 远程录像标志文件；**B 库补丁组**：`vent`（副驾出风 / 欢迎动画）、`theater`（剧场 / 全挡视频 / 挡内全屏 / Boombox）、`drivemodes`（加速模式 / 牵引力 / TLSSC / 自动换挡 / AP 限速 / USS 十区）、`otahide`（关闭 OTA / 屏蔽更新弹窗）、`summon`（智能召唤 1000m / 配置变化不重启）、`noelon`（17 个服务桩 + odin 远程执行面封堵）；**C SR 显示增强**：`libApVizGodot` 18 处 dd 补丁 + 注入 lane_smooth 代码页 + `ap_visualization.zip` shader / 配色改写 |
 
 `catalog.tsv` 格式：`键名 \t 类型 \t 模块 \t 中文说明 \t 默认值 \t ...`（320 项，可自行扩充）。
 
@@ -188,13 +187,18 @@ dotnet publish -c Release -r win-x64 -p:EnableWindowsTargeting=true
 
 `scripts/runtime/`（内嵌 Python 3.13 + asyncssh）不进版本库，需自行准备：把便携版 Python 放进 `scripts/runtime/`，保证 `runtime/python.exe` 存在。没有内嵌 runtime 时会回落到系统 `python`。
 
-⑥ 页的「定位偏移」用 `qtcarserver.py` 反汇编 `QtCarServer` 重新算补丁偏移，需要 `capstone` + `pyelftools`：
+⑥ 页 A 区的「定位偏移」用 `qtcarserver.py` 反汇编 `QtCarServer` 重新算补丁偏移，需要 `capstone` + `pyelftools`：
 
 ```powershell
 scripts\runtime\python.exe -m pip install capstone pyelftools
 ```
 
 没装也能用——三处偏移会回落到内置表（仅适用固件 `2026.26.200.11`），但换固件后必须装依赖重新定位。
+
+B 区库补丁组（`car_patch.py` + `tesla_groups.py`）共五组二进制补丁（vent / theater / drivemodes / otahide / summon），全部改同一份 `/var/car-menu/libGUI.patch` 副本（另改 `libQtCarVAPI.patch`、`libQtCarUtils.patch`），所以做成了**共享副本 + 可组合补丁组**：每组只动自己的字节，回滚一组不会连带回滚其他组；组状态从副本目标字节回读判定（on / off / staged / partial），副本没人用时才卸载并删除。`noelon` 组走纯 shell 分支：把 17 个后台服务的 `run` 用 sleep 桩 bind-mount 覆盖，并把 odin 三个网络脚本改名（sed）。
+C 区 SR 显示增强（`sr_enhance.py` + `lane_smooth_data.py`）：从车机拉原版 `libApVizGodot.so.1.0.0` 与 `ap_visualization.zip` → 本机 18 处 dd 补丁 + 注入 lane_smooth 代码页（x86-64 段，纯 Python 链接，无需额外工具链）→ 上传 `/var/car-menu` 后 bind-mount 覆盖，再 `sv restart apviz`。本机构建用合成原版库验证过：产物 SHA 与代码页 hook 字节（`e85e6c0f009090`）与上游一致。
+
+> 两组都**只在固件 `2026.26.200.11` 上验证过**；换固件前先在真机用「读取现状」比对哈希，不要盲点启用。
 
 ### macOS
 

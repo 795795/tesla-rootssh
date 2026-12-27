@@ -96,6 +96,18 @@ final class Backend: ObservableObject {
     @Published var mcuBusy = false
     @Published var mcuLocateMsg = ""
 
+    // 车机库补丁组（car_patch.py：vent / theater / drivemodes / otahide / summon / noelon）
+    @Published var cgList: [[String: Any]] = []
+    @Published var cgStatus: [String: Any] = [:]
+    @Published var cgMsg = "点「读取现状」查看各组补丁状态"
+    @Published var cgBusy = false
+    @Published var cgPicked = ""
+
+    // SR 显示增强（sr_enhance.py：libApVizGodot + ap_visualization.zip）
+    @Published var srStatus: [String: Any] = [:]
+    @Published var srMsg = "点「读取现状」查看 SR 增强状态"
+    @Published var srBusy = false
+
     private var agentProc: Process?
     private var revProc: Process?
 
@@ -507,6 +519,94 @@ extension Backend {
     }
 }
 
+// MARK: - 库补丁组（vent / theater / drivemodes / otahide / summon / noelon）
+extension Backend {
+    /// --list：组清单（id / title / desc / kind）
+    func cgLoadList() async {
+        let (_, o) = await pyScript("car_patch.py", ["--list"])
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let gs = j["groups"] as? [[String: Any]] else { return }
+        cgList = gs
+    }
+
+    func cgRefresh() async {
+        cgBusy = true
+        defer { cgBusy = false }
+        if cgList.isEmpty { await cgLoadList() }
+        let (_, o) = await pyScript("car_patch.py", ["--status"])
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            cgMsg = "读取补丁组状态失败"; cgStatus = [:]; return
+        }
+        cgStatus = j
+        cgMsg = Backend.cgFriendly(o)
+    }
+
+    func cgApply(_ id: String) async {
+        cgBusy = true; cgMsg = "正在启用 \(id)（打补丁 + bind-mount + 重启服务）…"
+        defer { cgBusy = false }
+        let (_, o) = await pyScript("car_patch.py", ["--apply", "--id", id])
+        cgMsg = Backend.cgFriendly(o)
+        await cgRefresh()
+    }
+
+    func cgRevert(_ id: String) async {
+        cgBusy = true; cgMsg = "正在回滚 \(id)…"
+        defer { cgBusy = false }
+        let (_, o) = await pyScript("car_patch.py", ["--revert", "--id", id])
+        cgMsg = Backend.cgFriendly(o)
+        await cgRefresh()
+    }
+
+    /// car_patch.py 的结果文本：msg + steps + checks + missing（与 mcuFriendly 同构）。
+    nonisolated static func cgFriendly(_ o: String) -> String {
+        return mcuFriendly(o)
+    }
+
+    /// 从 cgStatus 取某组状态：off / on / staged / partial / unknown
+    func cgState(_ id: String) -> String {
+        let gs = (cgStatus["groups"] as? [String: Any]) ?? [:]
+        let g = (gs[id] as? [String: Any]) ?? [:]
+        return (g["state"] as? String) ?? "unknown"
+    }
+}
+
+// MARK: - SR 显示增强（libApVizGodot + ap_visualization.zip）
+extension Backend {
+    func srRefresh() async {
+        srBusy = true
+        defer { srBusy = false }
+        let (_, o) = await pyScript("sr_enhance.py", ["--status"])
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            srMsg = "读取 SR 状态失败"; srStatus = [:]; return
+        }
+        srStatus = j
+        srMsg = Backend.mcuFriendly(o)
+    }
+
+    func srApply() async {
+        srBusy = true
+        srMsg = "正在从车机拉原版库（约 3 MB）+ 资源包（约 155 MB）并本机构建…，可能要两分钟"
+        defer { srBusy = false }
+        let (_, o) = await pyScript("sr_enhance.py", ["--apply"])
+        srMsg = Backend.mcuFriendly(o)
+        await srRefresh()
+    }
+
+    func srRevert() async {
+        srBusy = true; srMsg = "正在回滚 SR 增强…"
+        defer { srBusy = false }
+        let (_, o) = await pyScript("sr_enhance.py", ["--revert"])
+        srMsg = Backend.mcuFriendly(o)
+        await srRefresh()
+    }
+}
+
 // MARK: - 页签
 enum Page: String, CaseIterable, Identifiable {
     case home, config, cmd, files, ai, mcu
@@ -518,7 +618,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .cmd:    return "自定义命令"
         case .files:  return "文件管理"
         case .ai:     return "AI 帮改"
-        case .mcu:    return "远程哨兵回放"
+        case .mcu:    return "车机补丁"
         }
     }
     var num: String {
@@ -1094,13 +1194,19 @@ struct AIView: View {
     }
 }
 
-// MARK: - ⑥ 远程哨兵回放
+// MARK: - ⑥ 车机补丁（哨兵回放 / 库补丁组 / SR 显示增强）
 struct MCUView: View {
     @ObservedObject var backend: Backend
 
     private var flags: [String: Any] { (backend.mcuStatus["flags"] as? [String: Any]) ?? [:] }
     private var raw: [String: String] {
         (backend.mcuStatus["raw"] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+    }
+    private var cgGroups: [String: Any] {
+        (backend.cgStatus["groups"] as? [String: Any]) ?? [:]
+    }
+    private var srFlags: [String: Any] {
+        (backend.srStatus["flags"] as? [String: Any]) ?? [:]
     }
 
     private func chip(_ on: Bool, _ title: String) -> some View {
@@ -1111,82 +1217,234 @@ struct MCUView: View {
             .foregroundStyle(on ? Color.green : Color.secondary)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("远程哨兵录像回放").font(.largeTitle).bold()
-            Text("让中国区车机在官方 Tesla App 里显示「行车记录仪查看器」。"
-                 + "原理：QtCarServer 里 hasMobileDashcamViewer / mobileDashcamViewerEnabled "
-                 + "硬编码「CN → false」，patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。")
-                .font(.subheadline).foregroundStyle(.secondary)
-
-            // 状态条
-            HStack(spacing: 8) {
-                chip(flags["xpin_off"] as? Bool ?? false, "xpin 已关")
-                chip(flags["patched_bin"] as? Bool ?? false, "补丁文件在")
-                chip(flags["bind_mounted"] as? Bool ?? false, "已 bind-mount")
-                chip(flags["flag_file"] as? Bool ?? false, "标志文件")
-                Spacer()
-                Button { Task { await backend.mcuRefresh() } } label: {
-                    Label("读取现状", systemImage: "arrow.clockwise")
-                }.disabled(backend.mcuBusy || !backend.tunnelUp)
-            }
-
-            HStack(spacing: 10) {
-                Button { Task { await backend.mcuApply() } } label: {
-                    Label("一键启用", systemImage: "play.circle.fill")
-                }.buttonStyle(.borderedProminent)
-                 .disabled(backend.mcuBusy || !backend.tunnelUp)
-
-                Button { Task { await backend.mcuRevert() } } label: {
-                    Label("回滚", systemImage: "arrow.uturn.backward")
-                }.disabled(backend.mcuBusy || !backend.tunnelUp)
-
-                Button { Task { await backend.mcuLocate() } } label: {
-                    Label("定位偏移（换固件后用）", systemImage: "scope")
-                }.disabled(backend.mcuBusy || !backend.tunnelUp)
-
-                if backend.mcuBusy { ProgressView().controlSize(.small) }
-                Spacer()
-            }
-
-            if !backend.mcuLocateMsg.isEmpty {
-                Text(backend.mcuLocateMsg)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled).padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-            }
-
-            ScrollView {
-                Text(backend.mcuMsg)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-
-            if !raw.isEmpty {
-                Text("原始状态").font(.caption).bold()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(raw.keys.sorted(), id: \.self) { k in
-                            Text("\(k) = \(raw[k] ?? "")")
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                }
-                .frame(height: 120)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            Text("注意：xpin、bind-mount、标志文件在车机重启后失效，重启后需重跑「一键启用」；"
-                 + "固件升级会覆盖 QtCarServer，补丁偏移可能变化，请先「定位偏移」核对。"
-                 + "实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。")
-                .font(.caption2).foregroundStyle(.secondary)
+    /// 组状态 → 中文标签
+    private func stateText(_ s: String) -> String {
+        switch s {
+        case "on": return "已启用"
+        case "off": return "未启用"
+        case "staged": return "已打补丁未挂载"
+        case "partial": return "部分"
+        default: return "未知"
         }
-        .padding(20)
-        .onAppear { if backend.mcuStatus.isEmpty { Task { await backend.mcuRefresh() } } }
+    }
+
+    private func stateColor(_ s: String) -> Color {
+        switch s {
+        case "on": return .green
+        case "staged": return .orange
+        case "partial": return .orange
+        default: return .secondary
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("车机补丁").font(.largeTitle).bold()
+                Text("都是「改车机自带的二进制 / 库 → bind-mount 覆盖 → 重启服务」，"
+                     + "不改 /usr 原件，车机重启后失效需重跑。前置：① 页已完成 U 盘 Root，"
+                     + "SSH 隧道（:2200）连通。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+
+                // ───────────────────────── A. 哨兵回放
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("原理：QtCarServer 里 hasMobileDashcamViewer / "
+                             + "mobileDashcamViewerEnabled 硬编码「CN → false」，"
+                             + "patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。")
+                            .font(.caption).foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            chip(flags["xpin_off"] as? Bool ?? false, "xpin 已关")
+                            chip(flags["patched_bin"] as? Bool ?? false, "补丁文件在")
+                            chip(flags["bind_mounted"] as? Bool ?? false, "已 bind-mount")
+                            chip(flags["flag_file"] as? Bool ?? false, "标志文件")
+                            Spacer()
+                            Button { Task { await backend.mcuRefresh() } } label: {
+                                Label("读取现状", systemImage: "arrow.clockwise")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.mcuApply() } } label: {
+                                Label("一键启用", systemImage: "play.circle.fill")
+                            }.buttonStyle(.borderedProminent)
+                             .disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.mcuRevert() } } label: {
+                                Label("回滚", systemImage: "arrow.uturn.backward")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.mcuLocate() } } label: {
+                                Label("定位偏移（换固件后用）", systemImage: "scope")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            if backend.mcuBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        if !backend.mcuLocateMsg.isEmpty {
+                            Text(backend.mcuLocateMsg)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled).padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(nsColor: .textBackgroundColor),
+                                            in: RoundedRectangle(cornerRadius: 6))
+                        }
+
+                        ScrollView {
+                            Text(backend.mcuMsg)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        }
+                        .frame(height: 110)
+                        .background(Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8))
+
+                        if !raw.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("原始状态").font(.caption).bold()
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        ForEach(raw.keys.sorted(), id: \.self) { k in
+                                            Text("\(k) = \(raw[k] ?? "")")
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .textSelection(.enabled)
+                                        }
+                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                                }
+                                .frame(height: 90)
+                                .background(Color(nsColor: .textBackgroundColor),
+                                            in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }.padding(6)
+                } label: { Label("A. 行车记录仪远程回放（QtCarServer）", systemImage: "video") }
+
+                // ───────────────────────── B. 库补丁组
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("五组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），"
+                             + "所以各自启用 / 回滚互不影响；每次下发都是绝对目标字节，"
+                             + "下发前先核对原版字节，不符即中止。")
+                            .font(.caption).foregroundStyle(.secondary)
+
+                        HStack {
+                            Button { Task { await backend.cgRefresh() } } label: {
+                                Label("读取现状", systemImage: "arrow.clockwise")
+                            }.disabled(backend.cgBusy || !backend.tunnelUp)
+                            if backend.cgBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        if backend.cgList.isEmpty {
+                            Text("（组清单还没读到，点「读取现状」）")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(backend.cgList.indices, id: \.self) { i in
+                                let g = backend.cgList[i]
+                                let id = (g["id"] as? String) ?? ""
+                                let st = backend.cgState(id)
+                                HStack(alignment: .top, spacing: 8) {
+                                    Circle().fill(stateColor(st)).frame(width: 8, height: 8)
+                                        .padding(.top, 5)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text((g["title"] as? String) ?? id)
+                                            .font(.callout).bold()
+                                        Text((g["desc"] as? String) ?? "")
+                                            .font(.caption2).foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                    Text(stateText(st)).font(.caption)
+                                        .foregroundStyle(stateColor(st))
+                                    Button("启用") {
+                                        backend.cgPicked = id
+                                        Task { await backend.cgApply(id) }
+                                    }.disabled(backend.cgBusy || !backend.tunnelUp || st == "on")
+                                    Button("回滚") {
+                                        backend.cgPicked = id
+                                        Task { await backend.cgRevert(id) }
+                                    }.disabled(backend.cgBusy || !backend.tunnelUp || st == "off")
+                                }
+                                .padding(.vertical, 4)
+                                Divider()
+                            }
+                        }
+
+                        ScrollView {
+                            Text(backend.cgMsg)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        }
+                        .frame(height: 130)
+                        .background(Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(6)
+                } label: { Label("B. 库补丁组（GUI / VAPI / Utils + 服务桩）",
+                                 systemImage: "wrench.and.screwdriver") }
+
+                // ───────────────────────── C. SR 显示增强
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("原理：libApVizGodot 打 18 处 dd 补丁 + 注入 lane_smooth 代码页"
+                             + "（车道灰底稳定、标线平滑淡入淡出），资源包 ap_visualization.zip "
+                             + "改 shader 与三套配色（Type 4 横线修正）。上游只发脚本不发产物，"
+                             + "所以本机从车机拉原版文件现场构建（代码页已内置，无需工具链）。")
+                            .font(.caption).foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            chip(srFlags["md_lib"] as? Bool ?? false, "lib 已挂载")
+                            chip(srFlags["md_zip"] as? Bool ?? false, "zip 已挂载")
+                            chip(srFlags["svc"] as? Bool ?? false, "apviz 运行中")
+                            chip(srFlags["xpin_off"] as? Bool ?? false, "xpin 已关")
+                            Spacer()
+                            Button { Task { await backend.srRefresh() } } label: {
+                                Label("读取现状", systemImage: "arrow.clockwise")
+                            }.disabled(backend.srBusy || !backend.tunnelUp)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.srApply() } } label: {
+                                Label("一键启用 SR 增强", systemImage: "play.circle.fill")
+                            }.buttonStyle(.borderedProminent)
+                             .disabled(backend.srBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.srRevert() } } label: {
+                                Label("回滚到原版", systemImage: "arrow.uturn.backward")
+                            }.disabled(backend.srBusy || !backend.tunnelUp)
+
+                            if backend.srBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        ScrollView {
+                            Text(backend.srMsg)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        }
+                        .frame(height: 110)
+                        .background(Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(6)
+                } label: { Label("C. SR 显示增强（libApVizGodot + ap_visualization）",
+                                 systemImage: "road.lanes") }
+
+                Text("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
+                     + "固件升级会覆盖 QtCarServer / libQtCarGUI / libApVizGodot，补丁偏移可能变化，"
+                     + "先看上面的状态是否「未知」。哨兵回放的实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(20)
+        }
+        .onAppear {
+            if backend.mcuStatus.isEmpty { Task { await backend.mcuRefresh() } }
+            if backend.cgList.isEmpty { Task { await backend.cgRefresh() } }
+            if backend.srStatus.isEmpty { Task { await backend.srRefresh() } }
+        }
     }
 }
 

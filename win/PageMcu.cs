@@ -9,174 +9,459 @@ namespace TeslaRootSSH;
 
 internal static class PageMcu
 {
+    // 组 id → (标题, 说明, 行控件)
+    private sealed class GroupRow
+    {
+        public string Id = "", Title = "", Desc = "";
+        public Label Dot = null!, State = null!;
+        public Button Apply = null!, Revert = null!;
+        public Panel Row = null!;
+    }
+
     public static Control Build()
     {
         var root = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg, AutoScroll = true };
         int y = 16;
         void Add(Control c) => root.Controls.Add(c);
 
-        var h1 = Ui.H1("远程哨兵录像回放"); h1.Location = new Point(20, y); Add(h1); y += 36;
-        var sub = Ui.Sub1("让中国区车机在官方 Tesla App 里显示「行车记录仪查看器」。原理：QtCarServer 里 "
-                        + "hasMobileDashcamViewer / mobileDashcamViewerEnabled 硬编码「CN → false」，"
-                        + "patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。");
-        sub.Location = new Point(20, y); Add(sub); y += 28;
+        var h1 = Ui.H1("车机补丁"); h1.Location = new Point(20, y); Add(h1); y += 36;
+        var sub = Ui.Sub1("都是「改车机自带的二进制 / 库 → bind-mount 覆盖 → 重启服务」，"
+                        + "不改 /usr 原件，车机重启后失效需重跑。");
+        sub.Location = new Point(20, y); Add(sub); y += 24;
         var sub2 = Ui.Sub1("前置：① 页已完成 U 盘 Root，SSH 隧道（:2200）连通。");
-        sub2.Location = new Point(20, y); Add(sub2); y += 26;
+        sub2.Location = new Point(20, y); Add(sub2); y += 30;
 
-        // 状态芯片
-        var chipXpin = Chip("xpin 已关", false); chipXpin.Location = new Point(20, y); Add(chipXpin);
-        var chipBin = Chip("补丁文件在", false); chipBin.Location = new Point(130, y); Add(chipBin);
-        var chipMount = Chip("已 bind-mount", false); chipMount.Location = new Point(240, y); Add(chipMount);
-        var chipFlag = Chip("标志文件", false); chipFlag.Location = new Point(370, y); Add(chipFlag);
-        y += 42;
+        // ═══════════════ A. 哨兵回放 ═══════════════
+        var ga = MakeGroup("A. 行车记录仪远程回放（QtCarServer）", ref y); Add(ga);
+        var pa = new Panel { Location = new Point(8, 20), Width = 1060, Height = 300 };
+        ga.Controls.Add(pa);
 
-        // 操作按钮
-        var bStatus = Ui.Btn("读取现状", 100); bStatus.Location = new Point(20, y); Add(bStatus);
-        var bApply = Ui.Primary("一键启用", 100); bApply.Location = new Point(128, y); Add(bApply);
-        var bRevert = Ui.Btn("回滚", 80); bRevert.Location = new Point(236, y); Add(bRevert);
-        var bLocate = Ui.Btn("定位偏移（换固件后用）", 190); bLocate.Location = new Point(324, y); Add(bLocate);
-        var spin = new Label
+        var subA = Ui.Sub1("原理：QtCarServer 里 hasMobileDashcamViewer / mobileDashcamViewerEnabled "
+                         + "硬编码「CN → false」，patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。");
+        subA.Location = new Point(0, 0); subA.MaximumSize = new Size(1040, 0); pa.Controls.Add(subA);
+
+        var chipXpin = Chip("xpin 已关", 0, 26); pa.Controls.Add(chipXpin);
+        var chipBin = Chip("补丁文件在", 110, 26); pa.Controls.Add(chipBin);
+        var chipMount = Chip("已 bind-mount", 220, 26); pa.Controls.Add(chipMount);
+        var chipFlag = Chip("标志文件", 350, 26); pa.Controls.Add(chipFlag);
+
+        var bStatus = Ui.Btn("读取现状", 100); bStatus.Location = new Point(0, 66); pa.Controls.Add(bStatus);
+        var bApply = Ui.Primary("一键启用", 100); bApply.Location = new Point(108, 66); pa.Controls.Add(bApply);
+        var bRevert = Ui.Btn("回滚", 80); bRevert.Location = new Point(216, 66); pa.Controls.Add(bRevert);
+        var bLocate = Ui.Btn("定位偏移（换固件后用）", 190); bLocate.Location = new Point(304, 66); pa.Controls.Add(bLocate);
+        var spin = Spin(504, 74); pa.Controls.Add(spin);
+
+        var locateBox = OutBox(new Point(0, 108), 1044, 78, false); pa.Controls.Add(locateBox);
+        var output = OutBox(new Point(0, 194), 1044, 90, true); pa.Controls.Add(output);
+
+        // ═══════════════ B. 库补丁组 ═══════════════
+        var gb = MakeGroup("B. 库补丁组（GUI / VAPI / Utils + 服务桩）", ref y); Add(gb);
+        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 60 + 6 * 74 + 150 };
+        gb.Controls.Add(pb);
+
+        var subB = Ui.Sub1("五组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
+                         + "每次下发都是绝对目标字节，下发前先核对原版字节，不符即中止。");
+        subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
+
+        var bCgStatus = Ui.Btn("读取现状", 100); bCgStatus.Location = new Point(0, 40); pb.Controls.Add(bCgStatus);
+        var cgSpin = Spin(112, 48); pb.Controls.Add(cgSpin);
+
+        var rows = new List<GroupRow>();
+        int ry = 80;
+        foreach (var (id, title, desc) in GroupSeed())
         {
-            Text = "", AutoSize = true, ForeColor = Ui.Accent,
-            Location = new Point(524, y + 8)
-        };
-        Add(spin);
-        y += 42;
+            var row = new GroupRow { Id = id, Title = title, Desc = desc };
+            row.Row = new Panel { Location = new Point(0, ry), Width = 1044, Height = 70 };
 
-        var locateBox = new TextBox
-        {
-            Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-            Location = new Point(20, y), Width = 1044, Height = 92, Visible = false,
-            BackColor = Color.FromArgb(20, 20, 22), ForeColor = Color.Gainsboro,
-            Font = new Font("Consolas", 9F), WordWrap = false
-        };
-        Add(locateBox);
+            row.Dot = new Label
+            {
+                Text = "●", AutoSize = true, Font = new Font("Microsoft YaHei UI", 10F),
+                ForeColor = Ui.Sub, Location = new Point(0, 6)
+            };
+            row.Row.Controls.Add(row.Dot);
 
-        var output = new TextBox
-        {
-            Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
-            Location = new Point(20, y + 100), Width = 1044, Height = 300,
-            BackColor = Color.FromArgb(20, 20, 22), ForeColor = Color.Gainsboro,
-            Font = new Font("Consolas", 9F), WordWrap = false,
-            Text = "点「读取现状」查看车机当前补丁 / xpin / 标志文件状态"
-        };
-        Add(output);
-        y += 410;
+            var t = new Label
+            {
+                Text = title, AutoSize = true, ForeColor = Ui.Fg,
+                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold), Location = new Point(18, 2)
+            };
+            row.Row.Controls.Add(t);
 
-        var note = Ui.Sub1("注意：xpin、bind-mount、标志文件在车机重启后失效，重启后需重跑「一键启用」；"
-                         + "固件升级会覆盖 QtCarServer，补丁偏移可能变化，请先「定位偏移」核对。"
-                         + "实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。");
+            var d = new Label
+            {
+                Text = desc, AutoSize = true, ForeColor = Ui.Sub,
+                Font = new Font("Microsoft YaHei UI", 8.5F), Location = new Point(18, 24),
+                MaximumSize = new Size(760, 0)
+            };
+            row.Row.Controls.Add(d);
+
+            row.State = new Label
+            {
+                Text = "未知", AutoSize = true, ForeColor = Ui.Sub,
+                Font = new Font("Microsoft YaHei UI", 9F), Location = new Point(800, 6)
+            };
+            row.Row.Controls.Add(row.State);
+
+            row.Apply = Ui.Btn("启用", 60); row.Apply.Location = new Point(880, 2); row.Row.Controls.Add(row.Apply);
+            row.Revert = Ui.Btn("回滚", 60); row.Revert.Location = new Point(946, 2); row.Row.Controls.Add(row.Revert);
+
+            var sep = new Panel
+            {
+                Location = new Point(0, 66), Width = 1044, Height = 1,
+                BackColor = Color.FromArgb(52, 54, 60)
+            };
+            row.Row.Controls.Add(sep);
+
+            pb.Controls.Add(row.Row);
+            rows.Add(row);
+            ry += 74;
+        }
+
+        var cgOut = OutBox(new Point(0, ry + 6), 1044, 130, true);
+        pb.Controls.Add(cgOut);
+
+        // ═══════════════ C. SR 显示增强 ═══════════════
+        var gc = MakeGroup("C. SR 显示增强（libApVizGodot + ap_visualization）", ref y); Add(gc);
+        var pc = new Panel { Location = new Point(8, 20), Width = 1060, Height = 260 };
+        gc.Controls.Add(pc);
+
+        var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 注入 lane_smooth 代码页（车道灰底稳定、"
+                         + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
+                         + "上游只发脚本不发产物，所以本机从车机拉原版文件现场构建（代码页已内置，无需工具链）。");
+        subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
+
+        var sLib = Chip("lib 已挂载", 0, 40); pc.Controls.Add(sLib);
+        var sZip = Chip("zip 已挂载", 110, 40); pc.Controls.Add(sZip);
+        var sSvc = Chip("apviz 运行中", 220, 40); pc.Controls.Add(sSvc);
+        var sXpin = Chip("xpin 已关", 340, 40); pc.Controls.Add(sXpin);
+
+        var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, 78); pc.Controls.Add(bSrRefresh);
+        var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, 78); pc.Controls.Add(bSrApply);
+        var bSrRevert = Ui.Btn("回滚到原版", 110); bSrRevert.Location = new Point(266, 78); pc.Controls.Add(bSrRevert);
+        var cSpin = Spin(386, 86); pc.Controls.Add(cSpin);
+
+        var srOut = OutBox(new Point(0, 120), 1044, 120, true); pc.Controls.Add(srOut);
+
+        // ═══════════════ 底部说明 ═══════════════
+        y += 8;
+        var note = Ui.Sub1("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
+                         + "固件升级会覆盖 QtCarServer / libQtCarGUI / libApVizGodot，补丁偏移可能变化，"
+                         + "状态会显示「未知」。哨兵回放的实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。");
         note.Location = new Point(20, y); Add(note);
         note.MaximumSize = new Size(1040, 0);
 
-        void SetBusy(bool b)
+        // ═══════════════ 行为 ═══════════════
+        void SetBusy(Button[] bs, Label sp, bool b)
         {
-            bStatus.Enabled = !b; bApply.Enabled = !b; bRevert.Enabled = !b; bLocate.Enabled = !b;
-            spin.Text = b ? "执行中…" : "";
+            foreach (var x in bs) x.Enabled = !b;
+            sp.Text = b ? "执行中…" : "";
         }
 
-        void Show(string t)
-        {
-            output.Text = t.Replace("\r\n", "\n").Replace("\n", "\r\n");
-        }
+        static void Show(TextBox tb, string s) => tb.Text = s.Replace("\r\n", "\n").Replace("\n", "\r\n");
 
-        // 把 mcu_mod.py 的 JSON 转成可读文本（与 macOS 的 Backend.mcuFriendly 对齐）
-        static string Friendly(string raw)
-        {
-            int i = raw.IndexOf('{');
-            if (i < 0) return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw;
-            try
-            {
-                using var doc = JsonDocument.Parse(raw.Substring(i));
-                var r = doc.RootElement;
-                var sb = new System.Text.StringBuilder();
-                if (r.TryGetProperty("msg", out var m) && m.ValueKind == JsonValueKind.String)
-                    sb.Append(m.GetString());
-                if (r.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var st in steps.EnumerateArray())
-                    {
-                        bool ok = st.TryGetProperty("ok", out var okv)
-                                  && okv.ValueKind == JsonValueKind.True;
-                        string name = st.TryGetProperty("step", out var sn) ? sn.GetString() ?? "" : "";
-                        string det = st.TryGetProperty("detail", out var sd) ? sd.GetString() ?? "" : "";
-                        sb.Append('\n').Append(ok ? "✅ " : "❌ ").Append(name);
-                        if (det != "") sb.Append("  — ").Append(det);
-                    }
-                }
-                if (r.TryGetProperty("checks", out var checks) && checks.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var c in checks.EnumerateArray())
-                    {
-                        bool ok = c.TryGetProperty("ok", out var okv)
-                                  && okv.ValueKind == JsonValueKind.True;
-                        sb.Append('\n').Append(ok ? "✅ " : "❌ ").Append("补丁#");
-                        sb.Append(c.TryGetProperty("id", out var id) ? id.GetInt32() : 0);
-                        sb.Append(" 期望 ").Append(c.TryGetProperty("expect", out var ex) ? ex.GetString() : "");
-                        sb.Append(" 实得 ").Append(c.TryGetProperty("got", out var gt) ? gt.GetString() : "");
-                    }
-                }
-                if (r.TryGetProperty("missing", out var miss) && miss.ValueKind == JsonValueKind.Array)
-                {
-                    var items = new List<string>();
-                    foreach (var x in miss.EnumerateArray()) items.Add(x.GetString() ?? "");
-                    if (items.Count > 0) sb.Append("\n⚠️ ").Append(string.Join("；", items));
-                }
-                var s = sb.ToString();
-                return s == "" ? "（未返回内容）" : s;
-            }
-            catch { return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw; }
-        }
+        var bsA = new[] { bStatus, bApply, bRevert, bLocate };
+        var bsB = new[] { bCgStatus };
+        var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
 
-        void UpdateChips(string raw)
+        // ── A
+        async void RunA(string arg, string busyText)
         {
-            int i = raw.IndexOf('{');
-            if (i < 0) return;
-            try
-            {
-                using var doc = JsonDocument.Parse(raw.Substring(i));
-                var r = doc.RootElement;
-                if (!r.TryGetProperty("flags", out var f) || f.ValueKind != JsonValueKind.Object) return;
-                bool Get(string k) => f.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.True;
-                ChipSet(chipXpin, "xpin 已关", Get("xpin_off"));
-                ChipSet(chipBin, "补丁文件在", Get("patched_bin"));
-                ChipSet(chipMount, "已 bind-mount", Get("bind_mounted"));
-                ChipSet(chipFlag, "标志文件", Get("flag_file"));
-            }
-            catch { }
-        }
-
-        async void Run(string arg, string busyText)
-        {
-            SetBusy(true);
-            Show(busyText);
+            SetBusy(bsA, spin, true);
+            Show(output, busyText);
             var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg));
-            if (rc != 0 && o.Length > 0 && !o.Contains("{")) Show(o);
-            else Show(Friendly(o));
-            if (arg == "--status") UpdateChips(o);
-            SetBusy(false);
+            Show(output, rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o));
+            if (arg == "--status")
+            {
+                var flags = Flags(o);
+                if (flags != null)
+                {
+                    ChipSet(chipXpin, "xpin 已关", flags.GetValueOrDefault("xpin_off"));
+                    ChipSet(chipBin, "补丁文件在", flags.GetValueOrDefault("patched_bin"));
+                    ChipSet(chipMount, "已 bind-mount", flags.GetValueOrDefault("bind_mounted"));
+                    ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
+                }
+            }
+            SetBusy(bsA, spin, false);
         }
 
-        bStatus.Click += (s, e) => Run("--status", "正在读取车机状态…");
-        bApply.Click += (s, e) => Run("--apply", "正在打补丁并重启 QtCarServer，约 30 秒…");
+        bStatus.Click += (s, e) => RunA("--status", "正在读取车机状态…");
+        bApply.Click += (s, e) => RunA("--apply", "正在打补丁并重启 QtCarServer，约 30 秒…");
         bRevert.Click += (s, e) =>
         {
-            if (MessageBox.Show("确认回滚？将卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
+            if (MessageBox.Show("确认回滚哨兵回放？将卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            Run("--revert", "正在回滚…");
+            RunA("--revert", "正在回滚…");
         };
-
         bLocate.Click += async (s, e) =>
         {
-            SetBusy(true);
+            SetBusy(bsA, spin, true);
             locateBox.Visible = true;
-            locateBox.Text = "正在从车机拉取 QtCarServer 并定位偏移…";
+            Show(locateBox, "正在从车机拉取 QtCarServer 并定位偏移…");
             var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", "--locate"));
-            locateBox.Text = LocateText(o);
-            SetBusy(false);
+            _ = rc;
+            Show(locateBox, LocateText(o));
+            SetBusy(bsA, spin, false);
+        };
+
+        // ── B（组清单写死在 GroupSeed，状态/结果由 JSON 回填）
+        void ApplyRowState(string id, string state)
+        {
+            foreach (var r in rows)
+            {
+                if (r.Id != id) continue;
+                r.State.Text = StateText(state);
+                r.State.ForeColor = StateColor(state);
+                r.Dot.ForeColor = StateColor(state);
+                r.Apply.Enabled = state != "on";
+                r.Revert.Enabled = state != "off";
+            }
+        }
+
+        async void RefreshCg()
+        {
+            SetBusy(bsB, cgSpin, true);
+            Show(cgOut, "正在读取各组补丁状态…");
+            var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--status"));
+            Show(cgOut, Friendly(o));
+            var groups = GroupStates(o);
+            if (groups != null)
+                foreach (var kv in groups) ApplyRowState(kv.Key, kv.Value);
+            SetBusy(bsB, cgSpin, false);
+        }
+
+        bCgStatus.Click += (s, e) => RefreshCg();
+
+        foreach (var r in rows)
+        {
+            var row = r;
+            row.Apply.Click += async (s, e) =>
+            {
+                SetBusy(bsB, cgSpin, true);
+                Show(cgOut, "正在启用 " + row.Title + "（打补丁 + bind-mount + 重启服务）…");
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--apply --id " + row.Id));
+                Show(cgOut, Friendly(o));
+                SetBusy(bsB, cgSpin, false);
+                RefreshCg();
+            };
+            row.Revert.Click += async (s, e) =>
+            {
+                if (MessageBox.Show("确认回滚「" + row.Title + "」？将还原本组补丁字节，若没有其它组在用就卸挂载并删副本。",
+                        "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+                SetBusy(bsB, cgSpin, true);
+                Show(cgOut, "正在回滚 " + row.Title + "…");
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--revert --id " + row.Id));
+                Show(cgOut, Friendly(o));
+                SetBusy(bsB, cgSpin, false);
+                RefreshCg();
+            };
+        }
+
+        // ── C
+        async void RefreshSr()
+        {
+            SetBusy(bsC, cSpin, true);
+            Show(srOut, "正在读取 SR 增强状态…");
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--status"));
+            Show(srOut, Friendly(o));
+            var flags = Flags(o);
+            if (flags != null)
+            {
+                ChipSet(sLib, "lib 已挂载", flags.GetValueOrDefault("md_lib"));
+                ChipSet(sZip, "zip 已挂载", flags.GetValueOrDefault("md_zip"));
+                ChipSet(sSvc, "apviz 运行中", flags.GetValueOrDefault("svc"));
+                ChipSet(sXpin, "xpin 已关", flags.GetValueOrDefault("xpin_off"));
+            }
+            SetBusy(bsC, cSpin, false);
+        }
+
+        bSrRefresh.Click += (s, e) => RefreshSr();
+        bSrApply.Click += async (s, e) =>
+        {
+            SetBusy(bsC, cSpin, true);
+            Show(srOut, "正在从车机拉原版库（约 3 MB）+ 资源包（约 155 MB）并本机构建…，可能要两分钟");
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply"));
+            Show(srOut, Friendly(o));
+            SetBusy(bsC, cSpin, false);
+            RefreshSr();
+        };
+        bSrRevert.Click += async (s, e) =>
+        {
+            if (MessageBox.Show("确认回滚 SR 增强？将卸挂载、删副本并重启 apviz，车机回到原版 SR 显示。",
+                    "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            SetBusy(bsC, cSpin, true);
+            Show(srOut, "正在回滚 SR 增强…");
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--revert"));
+            Show(srOut, Friendly(o));
+            SetBusy(bsC, cSpin, false);
+            RefreshSr();
         };
 
         return root;
+    }
+
+    /// 组清单（与 mac 的 car_patch.py --list 一致）
+    private static IEnumerable<(string id, string title, string desc)> GroupSeed()
+    {
+        yield return ("vent", "副驾出风关闭 / 车辆欢迎动画",
+            "把 VehicleUtils::supportsVentShutoff() / supportsVehicleIntro() 改成恒 true，中国区也能关副驾出风、上车播欢迎动画。");
+        yield return ("theater", "剧场 / 全档位视频 / 剧场全屏 / 个性喇叭",
+            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮、Boombox 个性喇叭的挡位/通话限制。");
+        yield return ("drivemodes", "加速模式 / 牵引力控制 / TLSSC / 自动换挡 / AP 限速 / USS 十区",
+            "加速模式多一档、牵引力控制滑块恒显示、TLSSC 红绿灯（GUI+VAPI）、自动换挡、AP 速度限制、USS 十区显示。");
+        yield return ("otahide", "关闭 OTA / 屏蔽更新弹窗与图标",
+            "canUpdate 恒返回 0（挡住倒计时与 gostaged），并屏蔽更新弹窗与状态栏更新图标。");
+        yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
+            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程。");
+        yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
+            "把 17 个后台 / 日志 / 直播服务的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
+    }
+
+    private static string StateText(string s) => s switch
+    {
+        "on" => "已启用",
+        "off" => "未启用",
+        "staged" => "已打补丁未挂载",
+        "partial" => "部分",
+        _ => "未知"
+    };
+
+    private static Color StateColor(string s) => s switch
+    {
+        "on" => Ui.Accent,
+        "staged" => Color.FromArgb(230, 160, 60),
+        "partial" => Color.FromArgb(230, 160, 60),
+        _ => Ui.Sub
+    };
+
+    private static Dictionary<string, bool>? Flags(string raw)
+    {
+        int i = raw.IndexOf('{');
+        if (i < 0) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Substring(i));
+            if (!doc.RootElement.TryGetProperty("flags", out var f)
+                || f.ValueKind != JsonValueKind.Object) return null;
+            var d = new Dictionary<string, bool>();
+            foreach (var p in f.EnumerateObject())
+                d[p.Name] = p.Value.ValueKind == JsonValueKind.True;
+            return d;
+        }
+        catch { return null; }
+    }
+
+    /// 取 "groups": { id: { state: "on|off|staged|partial|unknown" } }
+    private static Dictionary<string, string>? GroupStates(string raw)
+    {
+        int i = raw.IndexOf('{');
+        if (i < 0) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Substring(i));
+            if (!doc.RootElement.TryGetProperty("groups", out var g)
+                || g.ValueKind != JsonValueKind.Object) return null;
+            var outd = new Dictionary<string, string>();
+            foreach (var p in g.EnumerateObject())
+            {
+                string st = "unknown";
+                if (p.Value.TryGetProperty("state", out var s)
+                    && s.ValueKind == JsonValueKind.String)
+                    st = s.GetString() ?? "unknown";
+                outd[p.Name] = st;
+            }
+            return outd;
+        }
+        catch { return null; }
+    }
+
+    private static GroupBox MakeGroup(string title, ref int y)
+    {
+        var box = new GroupBox
+        {
+            Text = title, Location = new Point(20, y), Width = 1080, Height = 330,
+            ForeColor = Ui.Sub, Font = new Font("Microsoft YaHei UI", 9F)
+        };
+        y += 338;
+        return box;
+    }
+
+    private static TextBox OutBox(Point at, int w, int h, bool fill) => new()
+    {
+        Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
+        Location = at, Width = w, Height = h, Visible = fill,
+        BackColor = Color.FromArgb(20, 20, 22), ForeColor = Color.Gainsboro,
+        Font = new Font("Consolas", 9F), WordWrap = false,
+        Text = fill ? "点「读取现状」查看车机当前状态" : ""
+    };
+
+    private static Label Spin(int x, int y) => new()
+    {
+        Text = "", AutoSize = true, ForeColor = Ui.Accent, Location = new Point(x, y)
+    };
+
+    private static Label Chip(string text, int x, int y)
+    {
+        var l = new Label
+        {
+            AutoSize = true, Font = new Font("Microsoft YaHei UI", 9F),
+            Padding = new Padding(6, 3, 6, 3), Location = new Point(x, y),
+            ForeColor = Ui.Sub, BackColor = Color.FromArgb(44, 45, 49)
+        };
+        l.Text = text;
+        return l;
+    }
+
+    private static void ChipSet(Label l, string text, bool on)
+    {
+        l.Text = (on ? "● " : "○ ") + text;
+        l.ForeColor = on ? Ui.Accent : Ui.Sub;
+        l.BackColor = on ? Color.FromArgb(34, 60, 46) : Color.FromArgb(44, 45, 49);
+    }
+
+    // 把 car_patch / sr_enhance / mcu_mod 的 JSON 转成可读文本（与 macOS 的 mcuFriendly 对齐）
+    private static string Friendly(string raw)
+    {
+        int i = raw.IndexOf('{');
+        if (i < 0) return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Substring(i));
+            var r = doc.RootElement;
+            var sb = new System.Text.StringBuilder();
+            if (r.TryGetProperty("msg", out var m) && m.ValueKind == JsonValueKind.String)
+                sb.Append(m.GetString());
+            if (r.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var st in steps.EnumerateArray())
+                {
+                    bool ok = st.TryGetProperty("ok", out var okv) && okv.ValueKind == JsonValueKind.True;
+                    string name = st.TryGetProperty("step", out var sn) ? sn.GetString() ?? "" : "";
+                    string det = st.TryGetProperty("detail", out var sd) ? sd.GetString() ?? "" : "";
+                    sb.Append('\n').Append(ok ? "✅ " : "❌ ").Append(name);
+                    if (det != "") sb.Append("  — ").Append(det);
+                }
+            }
+            if (r.TryGetProperty("checks", out var checks) && checks.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var c in checks.EnumerateArray())
+                {
+                    bool ok = c.TryGetProperty("ok", out var okv) && okv.ValueKind == JsonValueKind.True;
+                    sb.Append('\n').Append(ok ? "✅ " : "❌ ").Append("补丁#");
+                    sb.Append(c.TryGetProperty("id", out var id) ? id.GetInt32() : 0);
+                    sb.Append(" 期望 ").Append(c.TryGetProperty("expect", out var ex) ? ex.GetString() : "");
+                    sb.Append(" 实得 ").Append(c.TryGetProperty("got", out var gt) ? gt.GetString() : "");
+                }
+            }
+            if (r.TryGetProperty("missing", out var miss) && miss.ValueKind == JsonValueKind.Array)
+            {
+                var items = new List<string>();
+                foreach (var x in miss.EnumerateArray()) items.Add(x.GetString() ?? "");
+                if (items.Count > 0) sb.Append("\n⚠️ ").Append(string.Join("；", items));
+            }
+            var s = sb.ToString();
+            return s == "" ? "（未返回内容）" : s;
+        }
+        catch { return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw; }
     }
 
     private static string LocateText(string raw)
@@ -201,7 +486,7 @@ internal static class PageMcu
                 {
                     sb.Append("\r\n#").Append(p.TryGetProperty("id", out var id) ? id.GetInt32() : 0);
                     sb.Append(' ').Append(p.TryGetProperty("what", out var w) ? w.GetString() : "");
-                    sb.AppendFormat("  偏移 0x{0:X}  {1} → {2}",
+                    sb.AppendFormat("  偏移 {0} (0x{0:X})  {1} → {2}",
                         p.TryGetProperty("offset", out var off) ? off.GetInt32() : 0,
                         p.TryGetProperty("old", out var od) ? od.GetString() : "",
                         p.TryGetProperty("new", out var nw) ? nw.GetString() : "");
@@ -210,30 +495,5 @@ internal static class PageMcu
             return sb.ToString();
         }
         catch { return raw; }
-    }
-
-    private static Label Chip(string text, bool on)
-    {
-        var l = new Label
-        {
-            AutoSize = true, Font = new Font("Microsoft YaHei UI", 9F),
-            Padding = new Padding(6, 3, 6, 3)
-        };
-        l.Text = text;
-        Style(l, on);
-        l.Tag = text;
-        return l;
-    }
-
-    private static void Style(Label l, bool on)
-    {
-        l.ForeColor = on ? Ui.Accent : Ui.Sub;
-        l.BackColor = on ? Color.FromArgb(34, 60, 46) : Color.FromArgb(44, 45, 49);
-    }
-
-    private static void ChipSet(Label l, string text, bool on)
-    {
-        l.Text = (on ? "● " : "○ ") + text;
-        Style(l, on);
     }
 }

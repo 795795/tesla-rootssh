@@ -26,7 +26,7 @@ public class MainForm : Form
         tabs.TabPages.Add(Wrap("③ 自定义命令", PageCmd.Build()));
         tabs.TabPages.Add(Wrap("④ 文件管理", PageFiles.Build()));
         tabs.TabPages.Add(Wrap("⑤ AI 帮改", PageAI.Build()));
-        tabs.TabPages.Add(Wrap("⑥ 远程哨兵回放", PageMcu.Build()));
+        tabs.TabPages.Add(Wrap("⑥ 车机补丁", PageMcu.Build()));
         Controls.Add(tabs);
 
         // TRS_PAGE=1..6 指定启动页（调试/截图用，同 macOS 版 ROOTSSH_PAGE）
