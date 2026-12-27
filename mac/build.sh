@@ -17,7 +17,8 @@ swiftc -swift-version 5 -parse-as-library -O \
 echo "[2/5] 拷贝后端脚本 ..."
 mkdir -p "$SCRIPTS"
 cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
-   usbdisk.py netinfo.py make_fixip.py make_usb.py car_config.py catalog.tsv "$SCRIPTS/"
+   usbdisk.py netinfo.py make_fixip.py make_usb.py car_config.py catalog.tsv \
+   mcu_mod.py qtcarserver.py "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."

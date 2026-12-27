@@ -90,6 +90,12 @@ final class Backend: ObservableObject {
     @Published var fileMsg = ""
     @Published var fileText = ""
 
+    // 远程哨兵回放（mcu-mods）
+    @Published var mcuStatus: [String: Any] = [:]
+    @Published var mcuMsg = "点「读取现状」查看车机当前补丁 / xpin / 标志文件状态"
+    @Published var mcuBusy = false
+    @Published var mcuLocateMsg = ""
+
     private var agentProc: Process?
     private var revProc: Process?
 
@@ -413,9 +419,97 @@ extension Backend {
     }
 }
 
+// MARK: - 远程哨兵回放（mcu-mods）
+extension Backend {
+    /// 把 mcu_mod.py 的 JSON 结果转成一段可读文本（步骤 / 校验 / 提示）。
+    nonisolated static func mcuFriendly(_ o: String) -> String {
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return String(o.suffix(400))
+        }
+        var out = (j["msg"] as? String) ?? ""
+        if let steps = j["steps"] as? [[String: Any]] {
+            for st in steps {
+                let mark = (st["ok"] as? Bool) == true ? "✅" : "❌"
+                let name = (st["step"] as? String) ?? ""
+                let det = (st["detail"] as? String) ?? ""
+                out += "\n\(mark) \(name)"
+                if !det.isEmpty { out += "  — \(det)" }
+            }
+        }
+        if let checks = j["checks"] as? [[String: Any]] {
+            for c in checks {
+                let ok = (c["ok"] as? Bool) == true
+                out += "\n\(ok ? "✅" : "❌") 补丁#\(c["id"] as? Int ?? 0) 期望 \(c["expect"] as? String ?? "") 实得 \(c["got"] as? String ?? "")"
+            }
+        }
+        if let missing = j["missing"] as? [String], !missing.isEmpty {
+            out += "\n⚠️ " + missing.joined(separator: "；")
+        }
+        return out.isEmpty ? "（未返回内容）" : out
+    }
+
+    func mcuRefresh() async {
+        mcuBusy = true
+        defer { mcuBusy = false }
+        let (rc, o) = await pyScript("mcu_mod.py", ["--status"])
+        guard rc == 0, let d = o.data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            mcuMsg = "读取现状失败"; mcuStatus = [:]; return
+        }
+        mcuStatus = j
+        mcuMsg = Backend.mcuFriendly(o)
+    }
+
+    func mcuApply() async {
+        mcuBusy = true; mcuMsg = "正在打补丁并重启 QtCarServer，约 30 秒…"
+        defer { mcuBusy = false }
+        let (rc, o) = await pyScript("mcu_mod.py", ["--apply"])
+        _ = rc
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    func mcuRevert() async {
+        mcuBusy = true; mcuMsg = "正在回滚…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--revert"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    /// 拉车机上的 QtCarServer 到本机并重新定位补丁偏移（换固件后用）。
+    func mcuLocate() async {
+        mcuBusy = true; mcuLocateMsg = "正在从车机拉取 QtCarServer 并定位偏移…"
+        defer { mcuBusy = false }
+        let (rc, o) = await pyScript("mcu_mod.py", ["--locate"])
+        _ = rc
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            mcuLocateMsg = String(o.suffix(300)); return
+        }
+        guard (j["ok"] as? Bool) == true else {
+            mcuLocateMsg = "定位失败：\(j["msg"] as? String ?? "未知原因")"; return
+        }
+        var out = "来源：\(j["source"] as? String ?? "?")"
+        if let note = j["note"] as? String, !note.isEmpty { out += "（\(note)）" }
+        if let ps = j["patches"] as? [[String: Any]] {
+            for p in ps {
+                let off = p["offset"] as? Int ?? 0
+                out += "\n#\(p["id"] as? Int ?? 0) \(p["what"] as? String ?? "")"
+                out += String(format: "  偏移 0x%X  %@ → %@", off,
+                              p["old"] as? String ?? "", p["new"] as? String ?? "")
+            }
+        }
+        mcuLocateMsg = out
+    }
+}
+
 // MARK: - 页签
 enum Page: String, CaseIterable, Identifiable {
-    case home, config, cmd, files, ai
+    case home, config, cmd, files, ai, mcu
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -424,12 +518,13 @@ enum Page: String, CaseIterable, Identifiable {
         case .cmd:    return "自定义命令"
         case .files:  return "文件管理"
         case .ai:     return "AI 帮改"
+        case .mcu:    return "远程哨兵回放"
         }
     }
     var num: String {
         switch self {
         case .home: return "①"; case .config: return "②"; case .cmd: return "③"
-        case .files: return "④"; case .ai: return "⑤"
+        case .files: return "④"; case .ai: return "⑤"; case .mcu: return "⑥"
         }
     }
     var icon: String {
@@ -439,6 +534,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .cmd:    return "terminal"
         case .files:  return "folder"
         case .ai:     return "sparkles"
+        case .mcu:    return "video.badge.checkmark"
         }
     }
 }
@@ -479,6 +575,7 @@ struct ContentView: View {
                 case .cmd:    CmdView(backend: backend)
                 case .files:  FilesView(backend: backend)
                 case .ai:     AIView(backend: backend)
+                case .mcu:    MCUView(backend: backend)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -994,6 +1091,102 @@ struct AIView: View {
                 await MainActor.run { msg = "连接失败：\(error.localizedDescription)" }
             }
         }
+    }
+}
+
+// MARK: - ⑥ 远程哨兵回放
+struct MCUView: View {
+    @ObservedObject var backend: Backend
+
+    private var flags: [String: Any] { (backend.mcuStatus["flags"] as? [String: Any]) ?? [:] }
+    private var raw: [String: String] {
+        (backend.mcuStatus["raw"] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+    }
+
+    private func chip(_ on: Bool, _ title: String) -> some View {
+        Text((on ? "● " : "○ ") + title)
+            .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+            .background((on ? Color.green : Color.secondary).opacity(0.14),
+                        in: Capsule())
+            .foregroundStyle(on ? Color.green : Color.secondary)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("远程哨兵录像回放").font(.largeTitle).bold()
+            Text("让中国区车机在官方 Tesla App 里显示「行车记录仪查看器」。"
+                 + "原理：QtCarServer 里 hasMobileDashcamViewer / mobileDashcamViewerEnabled "
+                 + "硬编码「CN → false」，patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。")
+                .font(.subheadline).foregroundStyle(.secondary)
+
+            // 状态条
+            HStack(spacing: 8) {
+                chip(flags["xpin_off"] as? Bool ?? false, "xpin 已关")
+                chip(flags["patched_bin"] as? Bool ?? false, "补丁文件在")
+                chip(flags["bind_mounted"] as? Bool ?? false, "已 bind-mount")
+                chip(flags["flag_file"] as? Bool ?? false, "标志文件")
+                Spacer()
+                Button { Task { await backend.mcuRefresh() } } label: {
+                    Label("读取现状", systemImage: "arrow.clockwise")
+                }.disabled(backend.mcuBusy || !backend.tunnelUp)
+            }
+
+            HStack(spacing: 10) {
+                Button { Task { await backend.mcuApply() } } label: {
+                    Label("一键启用", systemImage: "play.circle.fill")
+                }.buttonStyle(.borderedProminent)
+                 .disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                Button { Task { await backend.mcuRevert() } } label: {
+                    Label("回滚", systemImage: "arrow.uturn.backward")
+                }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                Button { Task { await backend.mcuLocate() } } label: {
+                    Label("定位偏移（换固件后用）", systemImage: "scope")
+                }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                if backend.mcuBusy { ProgressView().controlSize(.small) }
+                Spacer()
+            }
+
+            if !backend.mcuLocateMsg.isEmpty {
+                Text(backend.mcuLocateMsg)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled).padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            ScrollView {
+                Text(backend.mcuMsg)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+
+            if !raw.isEmpty {
+                Text("原始状态").font(.caption).bold()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(raw.keys.sorted(), id: \.self) { k in
+                            Text("\(k) = \(raw[k] ?? "")")
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }
+                .frame(height: 120)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Text("注意：xpin、bind-mount、标志文件在车机重启后失效，重启后需重跑「一键启用」；"
+                 + "固件升级会覆盖 QtCarServer，补丁偏移可能变化，请先「定位偏移」核对。"
+                 + "实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .onAppear { if backend.mcuStatus.isEmpty { Task { await backend.mcuRefresh() } } }
     }
 }
 
