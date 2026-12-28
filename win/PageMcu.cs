@@ -36,14 +36,17 @@ internal static class PageMcu
         var pa = new Panel { Location = new Point(8, 20), Width = 1060, Height = 300 };
         ga.Controls.Add(pa);
 
-        var subA = Ui.Sub1("原理：QtCarServer 里 hasMobileDashcamViewer / mobileDashcamViewerEnabled "
-                         + "硬编码「CN → false」，patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。");
+        var subA = Ui.Sub1("原理：QtCarServer 与 libQtCarGUI 里各有一份 hasMobileDashcamViewer / "
+                         + "mobileDashcamViewerEnabled，硬编码「CN → false」；patch 五处字节并绕过 xpin。"
+                         + "GUI 那份不动的话，DashCamManager::remoteFeaturesChanged() 会 clearSentinel 把标志文件删掉"
+                         + "（标志文件过一会儿变灰 → App 看不了远程视频）。");
         subA.Location = new Point(0, 0); subA.MaximumSize = new Size(1040, 0); pa.Controls.Add(subA);
 
         var chipXpin = Chip("xpin 已关", 0, 26); pa.Controls.Add(chipXpin);
         var chipBin = Chip("补丁文件在", 110, 26); pa.Controls.Add(chipBin);
         var chipMount = Chip("已 bind-mount", 220, 26); pa.Controls.Add(chipMount);
         var chipFlag = Chip("标志文件", 350, 26); pa.Controls.Add(chipFlag);
+        var chipGui = Chip("GUI 守卫", 450, 26); pa.Controls.Add(chipGui);
 
         var bStatus = Ui.Btn("读取现状", 100); bStatus.Location = new Point(0, 66); pa.Controls.Add(bStatus);
         var bApply = Ui.Primary("一键启用", 100); bApply.Location = new Point(108, 66); pa.Controls.Add(bApply);
@@ -194,16 +197,17 @@ internal static class PageMcu
                     ChipSet(chipBin, "补丁文件在", flags.GetValueOrDefault("patched_bin"));
                     ChipSet(chipMount, "已 bind-mount", flags.GetValueOrDefault("bind_mounted"));
                     ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
+                    ChipSet(chipGui, "GUI 守卫", flags.GetValueOrDefault("gui_guarded"));
                 }
             }
             SetBusy(bsA, spin, false);
         }
 
         bStatus.Click += (s, e) => RunA("--status", "正在读取车机状态…");
-        bApply.Click += (s, e) => RunA("--apply", "正在打补丁并重启 QtCarServer，约 30 秒…");
+        bApply.Click += (s, e) => RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…");
         bRevert.Click += (s, e) =>
         {
-            if (MessageBox.Show("确认回滚哨兵回放？将卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
+            if (MessageBox.Show("确认回滚哨兵回放？将还原 GUI 补丁、卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             RunA("--revert", "正在回滚…");
         };

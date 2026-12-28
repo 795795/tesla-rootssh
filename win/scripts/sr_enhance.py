@@ -388,8 +388,8 @@ def _stat_raw():
     """一次 ssh 拿尺寸 / 哈希 / 挂载 / 服务 / xpin。返回 dict 或 None。"""
     cmds = [
         "echo __B__",
-        'echo "SZ $(stat -c %s %s 2>/dev/null)"' % (LIB, LIB),
-        'echo "SZ2 $(stat -c %s %s 2>/dev/null)"' % (ZIP, ZIP),
+        'echo "SZ $(stat -c %%s %s 2>/dev/null)"' % LIB,
+        'echo "SZ2 $(stat -c %%s %s 2>/dev/null)"' % ZIP,
         'echo "SH1 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % LIB,
         'echo "SH2 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % ZIP,
         'echo "MTA $(awk -v t=%s \'$2==t\' /proc/mounts 2>/dev/null | wc -l)"' % LIB,

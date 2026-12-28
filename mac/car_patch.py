@@ -307,8 +307,9 @@ def revert_lib(gid):
     # 还有别的组在用这份副本 → 保留挂载；没有 → 卸挂载 + 删副本
     others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
     d2, _ = _probe(others) if others else ({"bt": {}}, "")
+    gui_guard = mcu_mod.gui_guard_active()   # A 区哨兵回放的 GUI 守卫也在用 CG 副本
     for var in sorted({p["var"] for p in g["patches"]}):
-        still = False
+        still = (var == "CG" and gui_guard)
         for gid2 in others:
             for i, p in enumerate(BY_ID[gid2]["patches"]):
                 if p["var"] != var:
@@ -319,7 +320,7 @@ def revert_lib(gid):
         f = FILES[var]
         if still:
             steps.append({"step": "保留 %s 挂载" % var, "ok": True,
-                          "detail": "还有其它组在用这份副本"})
+                          "detail": "还有其它组或 A 区 GUI 守卫在用这份副本"})
             continue
         ok, o, e = ssh_ok("n=$(awk -v t=%s '$2==t' /proc/mounts | wc -l); "
                           "while [ \"$n\" -gt 0 ]; do umount %s 2>&1 || break; n=$((n-1)); done; "

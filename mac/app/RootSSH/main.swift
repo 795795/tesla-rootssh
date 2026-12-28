@@ -476,7 +476,7 @@ extension Backend {
     }
 
     func mcuApply() async {
-        mcuBusy = true; mcuMsg = "正在打补丁并重启 QtCarServer，约 30 秒…"
+        mcuBusy = true; mcuMsg = "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"
         defer { mcuBusy = false }
         let (rc, o) = await pyScript("mcu_mod.py", ["--apply"])
         _ = rc
@@ -1250,9 +1250,10 @@ struct MCUView: View {
                 // ───────────────────────── A. 哨兵回放
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("原理：QtCarServer 里 hasMobileDashcamViewer / "
-                             + "mobileDashcamViewerEnabled 硬编码「CN → false」，"
-                             + "patch 三处字节并绕过 xpin 与 dashcam-server 标志文件。")
+                        Text("原理：QtCarServer 与 libQtCarGUI 里各有一份 hasMobileDashcamViewer / "
+                             + "mobileDashcamViewerEnabled，硬编码「CN → false」；patch 五处字节并绕过 xpin。"
+                             + "GUI 那份不动的话，DashCamManager::remoteFeaturesChanged() 会 clearSentinel "
+                             + "把标志文件删掉（标志文件过一会儿变灰 → App 看不了远程视频）。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
@@ -1260,6 +1261,7 @@ struct MCUView: View {
                             chip(flags["patched_bin"] as? Bool ?? false, "补丁文件在")
                             chip(flags["bind_mounted"] as? Bool ?? false, "已 bind-mount")
                             chip(flags["flag_file"] as? Bool ?? false, "标志文件")
+                            chip(flags["gui_guarded"] as? Bool ?? false, "GUI 守卫")
                             Spacer()
                             Button { Task { await backend.mcuRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
