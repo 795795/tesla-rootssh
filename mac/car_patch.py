@@ -322,12 +322,14 @@ def revert_lib(gid):
             steps.append({"step": "保留 %s 挂载" % var, "ok": True,
                           "detail": "还有其它组或 A 区 GUI 守卫在用这份副本"})
             continue
-        ok, o, e = ssh_ok("n=$(awk -v t=%s '$2==t' /proc/mounts | wc -l); "
-                          "while [ \"$n\" -gt 0 ]; do umount %s 2>&1 || break; n=$((n-1)); done; "
-                          "rm -f %s; echo cleaned"
-                          % (f["path"], f["path"], f["copy"]), timeout=60)
-        steps.append({"step": "卸载并清理 %s" % var, "ok": ok,
-                      "detail": (o or e).strip()[:200]})
+        # 先停用这份库的服务（进程还映射着 → umount EBUSY），再逐层卸（含 -l 兜底）
+        svcs_using = sorted({FILES[v]["svc"] for v in {p["var"] for p in g["patches"]}})
+        for _sv in svcs_using:
+            ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % _sv, timeout=30)
+        uok, udet = mcu_mod._umount_all(f["path"])
+        ok, o, e = ssh_ok("rm -f %s; echo cleaned" % f["copy"], timeout=60)
+        steps.append({"step": "卸载并清理 %s" % var, "ok": uok and ok,
+                      "detail": ("%s；%s" % (udet, (o or e).strip()))[:200]})
 
     for svc in sorted({FILES[v]["svc"] for v in {p["var"] for p in g["patches"]}}):
         ok, o, e = ssh_ok("sv restart %s 2>/dev/null; sleep 5; sv status %s 2>/dev/null | head -1"

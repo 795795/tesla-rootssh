@@ -37,7 +37,7 @@ internal static class PageMcu
         ga.Controls.Add(pa);
 
         var subA = Ui.Sub1("原理：QtCarServer 与 libQtCarGUI 里各有一份 hasMobileDashcamViewer / "
-                         + "mobileDashcamViewerEnabled，硬编码「CN → false」；patch 五处字节并绕过 xpin。"
+                         + "mobileDashcamViewerEnabled，硬编码「CN → false」；patch 七处字节并绕过 xpin。"
                          + "GUI 那份不动的话，DashCamManager::remoteFeaturesChanged() 会 clearSentinel 把标志文件删掉"
                          + "（标志文件过一会儿变灰 → App 看不了远程视频）。");
         subA.Location = new Point(0, 0); subA.MaximumSize = new Size(1040, 0); pa.Controls.Add(subA);
@@ -47,12 +47,15 @@ internal static class PageMcu
         var chipMount = Chip("已 bind-mount", 220, 26); pa.Controls.Add(chipMount);
         var chipFlag = Chip("标志文件", 350, 26); pa.Controls.Add(chipFlag);
         var chipGui = Chip("GUI 守卫", 450, 26); pa.Controls.Add(chipGui);
+        var chipLive = Chip("实时哨兵", 540, 26); pa.Controls.Add(chipLive);
+        var bLive = Ui.Btn("实时哨兵", 90); bLive.Location = new Point(500, 66); pa.Controls.Add(bLive);
+        var bLiveRevert = Ui.Btn("回滚实时", 90); bLiveRevert.Location = new Point(596, 66); pa.Controls.Add(bLiveRevert);
 
         var bStatus = Ui.Btn("读取现状", 100); bStatus.Location = new Point(0, 66); pa.Controls.Add(bStatus);
         var bApply = Ui.Primary("一键启用", 100); bApply.Location = new Point(108, 66); pa.Controls.Add(bApply);
         var bRevert = Ui.Btn("回滚", 80); bRevert.Location = new Point(216, 66); pa.Controls.Add(bRevert);
         var bLocate = Ui.Btn("定位偏移（换固件后用）", 190); bLocate.Location = new Point(304, 66); pa.Controls.Add(bLocate);
-        var spin = Spin(504, 74); pa.Controls.Add(spin);
+        var spin = Spin(700, 74); pa.Controls.Add(spin);
 
         var locateBox = OutBox(new Point(0, 108), 1044, 78, false); pa.Controls.Add(locateBox);
         var output = OutBox(new Point(0, 194), 1044, 90, true); pa.Controls.Add(output);
@@ -198,6 +201,7 @@ internal static class PageMcu
                     ChipSet(chipMount, "已 bind-mount", flags.GetValueOrDefault("bind_mounted"));
                     ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
                     ChipSet(chipGui, "GUI 守卫", flags.GetValueOrDefault("gui_guarded"));
+                    ChipSet(chipLive, "实时哨兵", flags.GetValueOrDefault("live_ready"));
                 }
             }
             SetBusy(bsA, spin, false);
@@ -211,6 +215,8 @@ internal static class PageMcu
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             RunA("--revert", "正在回滚…");
         };
+        bLive.Click += (s, e) => RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…");
+        bLiveRevert.Click += (s, e) => RunA("--live-revert", "正在回滚实时画面…");
         bLocate.Click += async (s, e) =>
         {
             SetBusy(bsA, spin, true);
