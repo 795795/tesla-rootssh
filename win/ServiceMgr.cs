@@ -39,15 +39,24 @@ public static class ServiceMgr
         return string.Join(" ", ips);
     }
 
-    public static void Start(out string msg)
+    public static void Start(out string msg) => Start(out msg, null, null);
+
+    // ips / mac：选定的网卡（PageHome 传进来）；为空时用本机全部局域网 IP。
+    // 启动 HTTP 之前先生成 fixip.sh——车机 GET /fixip.sh 时 agent_server 才读得到。
+    public static void Start(out string msg, string? ips, string? mac)
     {
         Stop();
         if (!File.Exists(Backend.PythonExe)) { msg = "找不到内嵌 python：" + Backend.PythonExe; return; }
         try
         {
+            if (!Fixip.Ensure(ips ?? "", mac ?? "", out var ferr))
+            {
+                msg = "生成 fixip.sh 失败：" + ferr;
+                return;
+            }
             Agent = Launch("agent_server.py", "agent.out");
             Rev = Launch("rev_ssh_server.py", "rev.out");
-            msg = "后台服务已启动：HTTP 8000 / 反向 SSH 2222";
+            msg = "后台服务已启动（fixip.sh 已生成）：HTTP 8000 / 反向 SSH 2222";
         }
         catch (Exception ex) { msg = "启动失败：" + ex.Message; }
     }

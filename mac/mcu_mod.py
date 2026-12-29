@@ -149,11 +149,17 @@ def note_state(key, on=True):
         pass
 
 
+# 非交互 SSH 的 PATH 是 /bin:/sbin:/usr/bin:/usr/sbin，不含 /usr/local/bin ——
+# 直接 `sdv` / `lv` / `ldvs` 会 command not found（2026.26.200.11 fsd-cn 实测）。
+# 给每条 ssh 命令前置 PATH 修正，所有模块（mcu/car_patch/eap/restore）都受益。
+_PATH_PREFIX = "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH; "
+
+
 def ssh(cmd, timeout=90):
     args = [_ssh_exe(), "-i", SSH_KEY, "-p", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
-            TARGET, cmd]
+            TARGET, _PATH_PREFIX + cmd]
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
@@ -172,6 +178,28 @@ def ssh_ok(cmd, timeout=90):
 def tunnel_up():
     ok, o, _ = ssh_ok("echo __TRS_OK__", timeout=10)
     return ok and "__TRS_OK__" in o
+
+
+def xpin_off():
+    """关 xpin；没有 xpin 模块（/sys/kernel/security/xpin/enforce 不存在，
+    如 2026.26.200.11 fsd-cn）时直接算成功（无 xpin 也能正常 bind-mount）。
+    返回 (ok, detail, skipped)。"""
+    ok, o, e = ssh_ok(
+        "if [ -e %s ]; then echo 0 > %s && cat %s; else echo __NO_XPIN__; fi"
+        % (XPIN, XPIN, XPIN), timeout=20)
+    if not ok:
+        return False, (e or "").strip(), False
+    if "__NO_XPIN__" in (o or ""):
+        return True, "无 xpin 模块，跳过（SKIP_NO_XPIN）", True
+    return True, (o or "").strip(), False
+
+
+def xpin_on():
+    """回滚时恢复 xpin；没有模块就跳过（不报错）。"""
+    ok, o, e = ssh_ok(
+        "if [ -e %s ]; then echo 1 > %s; cat %s; else echo __NO_XPIN__; fi"
+        % (XPIN, XPIN, XPIN), timeout=20)
+    return ok, (o or e).strip()
 
 
 def hexdd(offset, hexbytes):
@@ -314,6 +342,50 @@ def _sym_stname(path, dynstr, sym):
     return None, "在 %s 的 .dynstr 里找不到符号名 %s" % (path, sym)
 
 
+_DYN_CACHE = {}
+
+
+def _dynsym_blob(path, lay):
+    """把 .dynsym 一次拉回本地（base64），进程内缓存。
+
+    以前每查一个符号就在车机上跑一遍 `od .dynsym | tr | fold | awk`——
+    一个库 10 个符号就是 10 遍几 MB 的文本管道，MCU2 上要几十秒。
+    现在 .dynsym 只取一次（~3MB），之后每个符号的索引查找都在本地做。
+    返回 (bytes, err)。
+    """
+    dynsym = lay["secs"].get(".dynsym")
+    if not dynsym:
+        return None, "%s 缺 .dynsym（被 strip 过？）" % path
+    key = (path, dynsym["off"], dynsym["size"])
+    hit = _DYN_CACHE.get(key)
+    if hit is not None:
+        return hit, None
+    cmd = ("tail -c +%d %s 2>/dev/null | head -c %d | base64 | tr -d '\\n'"
+           % (dynsym["off"] + 1, path, dynsym["size"]))
+    ok, o, _ = ssh_ok(cmd, timeout=300)
+    if not ok:
+        return None, "%s 读取 .dynsym 失败" % path
+    try:
+        ds = base64.b64decode((o or "").strip() or b"")
+    except Exception:
+        return None, "%s 的 .dynsym base64 解码失败" % path
+    if len(ds) < 24:
+        return None, "%s 的 .dynsym 为空" % path
+    _DYN_CACHE[key] = ds
+    return ds, None
+
+
+def _sym_index(ds, st_name):
+    """在 .dynsym 里找 st_name 下标（按 24 字节记录首 4 字节比对）。找不到返回 None。"""
+    pat = struct.pack("<I", st_name)
+    i = ds.find(pat, 0)
+    while i >= 0:
+        if i % 24 == 0:
+            return i // 24
+        i = ds.find(pat, i + 1)
+    return None
+
+
 def _sym_off(path, lay, sym):
     """符号名 → 文件偏移的入口地址 + 原始 6 字节。
 
@@ -326,16 +398,24 @@ def _sym_off(path, lay, sym):
     st_name, err = _sym_stname(path, dynstr, sym)
     if st_name is None:
         return None, err
-    pat = struct.pack("<I", st_name).hex()
-    cmd = ("dd if=%s bs=1 skip=%d count=%d 2>/dev/null | od -An -v -tx1 "
-           "| tr -d ' \\n' | fold -w 48 "
-           "| awk -v p=%s 'index($0,p)==1{print NR-1; exit}'"
-           % (path, dynsym["off"], dynsym["size"], pat))
-    ok, o, _ = ssh_ok(cmd, timeout=180)
-    idx_s = (o or "").strip()
-    if not idx_s.isdigit():
-        return None, "%s 在 %s 的 .dynsym 里找不到对应的符号记录" % (sym, path)
-    rec = _rd(path, dynsym["off"] + int(idx_s) * 24, 24)
+    ds, derr = _dynsym_blob(path, lay)
+    if ds is not None:
+        i = _sym_index(ds, st_name)
+        if i is None:
+            return None, "%s 在 %s 的 .dynsym 里找不到对应的符号记录" % (sym, path)
+        rec = ds[i * 24:(i + 1) * 24]
+    else:
+        # .dynsym 拉不回来（超时/内存）→ 退回在车机上 grep 的旧路径
+        pat = struct.pack("<I", st_name).hex()
+        cmd = ("tail -c +%d %s 2>/dev/null | head -c %d | od -An -v -tx1 "
+               "| tr -d ' \\n' | fold -w 48 "
+               "| awk -v p=%s 'index($0,p)==1{print NR-1; exit}'"
+               % (dynsym["off"] + 1, path, dynsym["size"], pat))
+        ok, o, _ = ssh_ok(cmd, timeout=180)
+        idx_s = (o or "").strip()
+        if not idx_s.isdigit():
+            return None, "%s 在 %s 的 .dynsym 里找不到对应的符号记录" % (sym, path)
+        rec = _rd(path, dynsym["off"] + int(idx_s) * 24, 24)
     if not rec or len(rec) < 24:
         return None, "读 .dynsym 记录失败（%s）" % sym
     st_shndx = struct.unpack_from("<H", rec, 6)[0]
@@ -505,7 +585,8 @@ def _cg_patches_in_use():
     if d is None:
         return True
     for gid in ids:
-        for i, p in enumerate(car_patch.BY_ID[gid]["patches"]):
+        # 用 _eff_patches：换构建（fsd-cn）时补丁偏移是符号重定位后的，不能看内置偏移
+        for i, p in enumerate(car_patch._eff_patches(gid)):
             if p["var"] != "CG":
                 continue
             cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
@@ -772,11 +853,24 @@ def _umount_all(target, tries=8):
 
 
 def revert_gui(stop_svc=True):
-    """还原 GUI 三处补丁字节；副本没人用了就停 qtcar → 卸挂载 → 删副本 → 起 qtcar。"""
+    """还原 GUI 三处补丁字节；副本没人用了就停 qtcar → 卸挂载 → 删副本 → 起 qtcar。
+    没有 gui_guard.json（比如只启用过「能力全放开」，没跑过 A 区守卫）但 GUI 副本
+    仍被挂载时，也要走卸载清理，否则 /var/car-menu/libGUI.patch 会残留。"""
     steps = []
     m = _gui_meta()
     ents = _gui_entries(m)
     if not ents:
+        if _is_mounted(GUI_LIB) and not _cg_patches_in_use():
+            if stop_svc:
+                ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % GUI_SVC, timeout=30)
+            uok, udet = _umount_all(GUI_LIB)
+            ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (GUI_COPY, GUI_GUARD), timeout=60)
+            steps.append({"step": "卸载并清理 libQtCarGUI 副本（无守卫记录）", "ok": uok and ok,
+                          "detail": "%s；%s" % (udet, (o or e).strip()[:120])})
+            if stop_svc:
+                ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; echo up" % (GUI_SVC, GUI_SVC),
+                       timeout=60)
+            return steps
         steps.append({"step": "还原 GUI 侧补丁", "ok": True, "detail": "无 GUI 守卫记录，跳过"})
         return steps
     cur = _gui_bytes_any(ents)
@@ -916,10 +1010,10 @@ def apply_webcam_full(do_restart=True):
         return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
 
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    ok, det, _skipped = xpin_off()
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
     if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
 
     files = [
         ("QtCarServer", BINPATH, PATCHED, SVC, WEBCAM_SYMS, frozenset(), frozenset()),
@@ -930,16 +1024,35 @@ def apply_webcam_full(do_restart=True):
     ]
     overall = True
     for label, orig, copy, svc, syms, skip, falses in files:
-        ex, _, _ = ssh_ok("test -f %s && echo ok" % orig, timeout=20)
-        if "ok" not in (ex or ""):
+        exok, exo, _ = ssh_ok("test -f %s && echo ok" % orig, timeout=20)
+        if not (exok and "ok" in (exo or "")):
             steps.append({"step": "%s：原文件不存在，跳过" % label, "ok": True, "detail": orig})
             continue
-        ssh_ok("mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 644 %s; fi; echo ok"
-               % (copy, orig, copy, copy), timeout=180)
+
+        # 可执行文件副本必须保留 +x（否则 bind-mount 后 qtcar-carserver 起不来）；.so 用 644。
+        # 共享副本已存在就复用（可能已打上 A 区守卫 / B 区补丁，不能重 cp 覆盖）。
+        mode = "755" if orig == BINPATH else "644"
+        cpok, cpo, _ = ssh_ok(
+            "mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod %s %s && echo copied; "
+            "else echo exists; fi" % (copy, orig, copy, mode, copy), timeout=180)
+        if not (cpok and ("copied" in (cpo or "") or "exists" in (cpo or ""))):
+            steps.append({"step": "%s 准备副本" % label, "ok": False, "detail": (cpo or "").strip()[:200]})
+            overall = False
+            continue
+        if orig == BINPATH:
+            # 副本可能正被运行中的 qtcar-carserver 映射（A 区启用过时）→ 先停再改，否则 dd 会 ETXTBSY
+            ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % svc, timeout=30)
+            stopped_bin = True
+        else:
+            stopped_bin = False
+
         pr, err = _patch_sym_entries(copy, syms, skip_names=skip, false_names=falses)
         if pr is None:
             steps.append({"step": "%s 打补丁" % label, "ok": False, "detail": err})
             overall = False
+            if stopped_bin:
+                # 已经停了服务就一定要拉起来，不管 do_restart（否则车机少一个服务）
+                ssh_ok("sv start %s 2>/dev/null; echo up" % svc, timeout=60)
             continue
         n_ok = sum(1 for x in pr["written"] if x["ok"])
         n_miss = len([s for s in pr["skipped"] if s["status"].startswith("miss")])
@@ -965,6 +1078,9 @@ def apply_webcam_full(do_restart=True):
             rk, ro, re_ = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 3; "
                                  "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
             steps.append({"step": "重启 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
+        elif stopped_bin:
+            # do_restart=False 但刚才为改二进制停了它 → 也得拉回来
+            ssh_ok("sv start %s 2>/dev/null; echo up" % svc, timeout=60)
 
     ok, o, e = ssh_ok(
         "mkdir -p /tmp/dashcam; printf '\\n' > %s; printf '\\n' > %s; "
@@ -972,9 +1088,10 @@ def apply_webcam_full(do_restart=True):
         % (FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO), timeout=30)
     steps.append({"step": "建 dashcam / photobooth 标志文件", "ok": ok and "created" in (o or ""),
                   "detail": "remote_dashcam_enabled + remote_photobooth_enabled"})
-    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; sdv GUI_CamViewerServiceEnabled true; "
-                      "echo sdv_ok", timeout=40)
-    steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-200:]})
+    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true && sdv GUI_CamViewerServiceEnabled true "
+                      "&& echo sdv_ok", timeout=40)
+    steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
+                  "detail": (o or e).strip()[-200:]})
 
     bad = [s for s in steps if not s["ok"]]
     if not bad:
@@ -986,23 +1103,69 @@ def apply_webcam_full(do_restart=True):
             "steps": steps}
 
 
+def _lib_in_use_by_groups(var):
+    """B 区库补丁组是否仍在用这个库副本（有组 state==on）。用于决定回滚全放开时
+    能不能直接把共享副本卸掉/删掉。"""
+    try:
+        st = car_patch_status_all()
+        if not st.get("ok"):
+            return False
+        for gid, g in (st.get("groups") or {}).items():
+            if gid == "noelon":
+                continue
+            if g.get("state") == "on" and var in (g.get("vars") or []):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def revert_webcam_full():
-    """回滚全能力放开：先单独卸 VAPI（revert() 不管它），再走完整回滚。"""
+    """回滚全能力放开：先单独卸 VAPI（revert() 不管它），再走完整回滚。
+    最后必须把 qtcar-vehicle 拉起来（revert() 只重启 qtcar-carserver/qtcar）。"""
     steps = []
     ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
     steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
     if _is_mounted(VAPI_LIB):
         uok, udet = _umount_all(VAPI_LIB)
         steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
-    ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
-    steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
+    # 只有 B 区也没在用 VAPI 副本时才删它（否则会把 B 区补丁一起抹掉）
+    if _lib_in_use_by_groups("CV"):
+        steps.append({"step": "保留 libQtCarVAPI 副本（B 区库补丁组仍在使用）", "ok": True, "detail": VAPI_COPY})
+    else:
+        ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
+        steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
     rv = revert()
     steps.extend(rv.get("steps", []))
+    # 停过 qtcar-vehicle 就得拉起来（revert() 只重启 qtcar-carserver/qtcar）；
+    # 若 B 区库组仍在用 VAPI，revert() 之后它还得继续跑，不能留成 stopped。
+    ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                      "sv status %s 2>/dev/null | head -1" % (VAPI_SVC, VAPI_SVC, VAPI_SVC), timeout=90)
+    steps.append({"step": "重启 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
     allok = all(s["ok"] for s in steps)
     if allok:
         note_state("webcam_full", False)
     return {"ok": allok, "steps": steps,
             "msg": "已回滚摄像头全放开" if allok else "回滚有未完成步骤"}
+
+
+def car_patch_status_all():
+    """跨模块调用 car_patch.status(ALL_IDS)（延迟 import，避免循环依赖）。"""
+    try:
+        import car_patch
+        return car_patch.status(car_patch.ALL_IDS)
+    except Exception:
+        return {"ok": False}
+
+
+def webcam_full_active():
+    """「能力全放开」是否处于启用状态（trs_state 里记了 webcam_full）。
+    给 car_patch.revert_lib 用：还在用共享 CG/CV 副本时不要把它卸掉删掉。"""
+    try:
+        import trs_state
+        return bool(trs_state.get().get("webcam_full"))
+    except Exception:
+        return False
 
 
 def _is_mounted(target):
@@ -1047,7 +1210,7 @@ def status():
         if "=" in line:
             k, _, v = line.partition("=")
             d[k.strip()] = v.strip()
-    flags["xpin_off"] = d.get("xpin") == "0"
+    flags["xpin_off"] = d.get("xpin") in ("0", "NA")   # NA = 无 xpin 模块（fsd-cn），等同已关
     flags["bind_mounted"] = bool(d.get("mounted"))
     flags["flag_file"] = d.get("flag") == "yes"
     flags["patched_bin"] = bool(d.get("patched"))
@@ -1099,11 +1262,12 @@ def apply(patches=None, do_restart=True):
         patches = list(patches)
         steps.append({"step": "使用自定义补丁表", "ok": True, "detail": "%d 处" % len(patches)})
 
-    # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）；
+    #    无 xpin 模块的固件（fsd-cn）跳过即可。
+    ok, det, _skipped = xpin_off()
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
     if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
 
     # 2) 停服务再复制，避免 "Text file busy"
     ok, o, e = ssh_ok("sv stop %s 2>/dev/null; echo stopped" % SVC, timeout=30)
@@ -1173,9 +1337,10 @@ def apply(patches=None, do_restart=True):
                   "detail": (o or e).strip()})
 
     # 8) 持久开关
-    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; "
-                      "sdv GUI_CamViewerServiceEnabled true; echo sdv_ok", timeout=40)
-    steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-300:]})
+    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true && "
+                      "sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
+    steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
+                  "detail": (o or e).strip()[-300:]})
 
     # 9) 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + GUI_mobileCameraAccessEnabled
     lsteps, lok = apply_live(do_restart=do_restart)
@@ -1215,13 +1380,17 @@ def revert():
     cmds = [
         ("删除补丁文件", "rm -f %s; echo removed" % PATCHED),
         ("删除标志文件", "rm -f %s %s; echo removed" % (FLAG, FLAG_PHOTO)),
-        ("恢复 xpin", "echo 1 > %s; cat %s" % (XPIN, XPIN)),
+        ("恢复 xpin", None),  # 用 xpin_on()：无模块时跳过
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
                    "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
         ("还原配置开关", "sdv FEATURE_CamViewerServiceEnabled false; "
-                    "sdv GUI_CamViewerServiceEnabled false; echo done"),
+                    "sdv GUI_CamViewerServiceEnabled false; echo done"),  # 还原走 best-effort，不因缺失失败
     ]
     for name, c in cmds:
+        if c is None:
+            okx, detx = xpin_on()
+            steps.append({"step": name, "ok": okx, "detail": detx[-300:]})
+            continue
         ok, o, e = ssh_ok(c, timeout=60)
         steps.append({"step": name, "ok": ok, "detail": (o or e).strip()[-300:]})
     bad = [s for s in steps if not s["ok"]]

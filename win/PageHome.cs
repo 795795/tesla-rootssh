@@ -139,7 +139,12 @@ internal static class PageHome
         void RefreshStatus() { status.Text = StatusText(); }
         bStat.Click += (s, e) => { RefreshStatus(); Log("状态：" + status.Text); LogDiag(); };
         bDbg.Click += (s, e) => DebugLog.Show(bDbg.FindForm()!);
-        bSsh.Click += (s, e) => { ServiceMgr.Start(out var m); Log(m); LogDiag(); RefreshStatus(); };
+        bSsh.Click += (s, e) =>
+        {
+            string sip = "", smac = "";
+            if (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) { sip = nics[nic.SelectedIndex].ip; smac = nics[nic.SelectedIndex].mac; }
+            ServiceMgr.Start(out var m, sip, smac); Log(m); LogDiag(); RefreshStatus();
+        };
         bStop.Click += (s, e) => { ServiceMgr.Stop(); Log("已停止后台服务"); RefreshStatus(); };
         bMake.Click += (s, e) =>
         {
@@ -147,8 +152,9 @@ internal static class PageHome
             if (d == null) { Log("⚠️ 先选择 U 盘"); return; }
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 写盘需要管理员权限：请关闭程序，右键「以管理员身份运行」后再试。"); MessageBox.Show("写 U 盘需要管理员权限，请右键「以管理员身份运行」本程序。", "Tesla Root SSH"); return; }
             var ip = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].ip : "";
+            var nmac = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].mac : "";
             if (ip == "") { Log("⚠️ 未探测到电脑 IP"); return; }
-            ServiceMgr.Start(out var sm); Log(sm); LogDiag();
+            ServiceMgr.Start(out var sm, ip, nmac); Log(sm); LogDiag();
             Log($"正在写 PhysicalDrive{d.Index}（LBA {d.Lba}），只写末 512 字节…");
             try
             {

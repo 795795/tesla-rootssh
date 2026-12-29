@@ -69,12 +69,19 @@ internal static class DebugLog
         var timer = new System.Windows.Forms.Timer { Interval = 2000 };
         timer.Tick += (s, e) => Refresh2();
         timer.Start();
-        f.FormClosed += (s, e) => timer.Stop();
+        f.FormClosed += (s, e) =>
+        {
+            timer.Stop();
+            timer.Dispose();
+            info.Font.Dispose();
+            tb.Font.Dispose();
+        };
 
         f.Controls.Add(tb);
         f.Controls.Add(top);
         Refresh2();
-        f.ShowDialog(owner);
+        try { f.ShowDialog(owner); }
+        finally { f.Dispose(); }
     }
 
     private static string ReadTails()

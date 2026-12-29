@@ -227,6 +227,8 @@ public static class UsbDisk
         public readonly List<string> Names = new();
         public string Err = "";
         public int CountOnDisk = 0;
+        // 枚举卷失败时 CountOnDisk 仍是 0，Count < CountOnDisk 判断会漏掉 Err —— 用这个兜底。
+        public bool Failed => Err.Length > 0 && Handles.Count < Math.Max(CountOnDisk, 1);
     }
 
     private static bool VolumeOnDisk(IntPtr vol, int diskIndex)
@@ -275,13 +277,14 @@ public static class UsbDisk
                     res.Err = "卷 " + vpath + " 无法锁定（" + Win32Text(Marshal.GetLastWin32Error()) + "）";
                     CloseHandle(hv); continue;
                 }
+                // 先把卷的脏页刷盘再 dismount —— dismount 之后卷已卸载，FlushFileBuffers 无意义
+                FlushFileBuffers(hv);
                 if (!DeviceIoControlRaw(hv, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
                 {
                     res.Err = "卷 " + vpath + " 卸载失败（" + Win32Text(Marshal.GetLastWin32Error()) + "）";
                     DeviceIoControlRaw(hv, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
                     CloseHandle(hv); continue;
                 }
-                FlushFileBuffers(hv);
                 res.Handles.Add(hv);
                 res.Names.Add(vpath);
             } while (FindNextVolumeW(find, sb, (uint)sb.Capacity));
@@ -392,7 +395,7 @@ public static class UsbDisk
 
             // 0) 锁定并卸载该盘上所有卷（裸写落在已挂载卷的扇区会被 ERROR_ACCESS_DENIED 拒掉）
             vl = LockVolumesOnDisk(index);
-            if (vl.Handles.Count < vl.CountOnDisk)
+            if (vl.Handles.Count < vl.CountOnDisk || vl.Failed)
             {
                 r.Win32 = 5;
                 r.Msg = "写盘前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")
@@ -484,7 +487,7 @@ public static class UsbDisk
 
             // 锁定并卸载该盘上所有卷，否则裸写会被 ERROR_ACCESS_DENIED 拒掉
             vl = LockVolumesOnDisk(index);
-            if (vl.Handles.Count < vl.CountOnDisk)
+            if (vl.Handles.Count < vl.CountOnDisk || vl.Failed)
             {
                 r.Win32 = 5;
                 r.Msg = "恢复前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")

@@ -220,7 +220,7 @@ internal static class PageMcu
 
         static void Show(TextBox tb, string s) => tb.Text = s.Replace("\r\n", "\n").Replace("\n", "\r\n");
 
-        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bWf, bWfRevert };
+        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bWf, bWfRevert, bLive, bLiveRevert };
         var bsB = new[] { bCgStatus };
         var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
         var bsD = new[] { bEapRefresh, bEapApply, bEapRevert };
@@ -276,12 +276,14 @@ internal static class PageMcu
         };
 
         // ── A
-        async Task RunA(string arg, string busyText)
+        async Task RunA(string arg, string busyText, string? keepPrev = null)
         {
             SetBusy(bsA, spin, true);
             Show(output, busyText);
             var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg));
             Show(output, rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o));
+            if (arg == "--status" && keepPrev != null)
+                Show(output, keepPrev.TrimEnd() + "\r\n\r\n──── 状态 ────\r\n" + output.Text);
             if (arg == "--status")
             {
                 var flags = Flags(o);
@@ -317,23 +319,25 @@ internal static class PageMcu
         }
 
         bStatus.Click += async (s, e) => await RunA("--status", "正在读取车机状态…");
-        bApply.Click += async (s, e) => { await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"); await RunA("--status", "刷新状态…"); };
+        bApply.Click += async (s, e) => { await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
         bRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚哨兵回放？将还原 GUI 补丁、卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             await RunA("--revert", "正在回滚…");
-            await RunA("--status", "刷新状态…");
+            var prev = output.Text;
+            await RunA("--status", "刷新状态…", prev);
         };
-        bLive.Click += async (s, e) => { await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…"); await RunA("--status", "刷新状态…"); };
-        bLiveRevert.Click += async (s, e) => { await RunA("--live-revert", "正在回滚实时画面…"); await RunA("--status", "刷新状态…"); };
-        bWf.Click += async (s, e) => { await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…"); await RunA("--status", "刷新状态…"); };
+        bLive.Click += async (s, e) => { await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bLiveRevert.Click += async (s, e) => { await RunA("--live-revert", "正在回滚实时画面…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bWf.Click += async (s, e) => { await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
         bWfRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚「能力全放开」？将卸载三库挂载、删副本、恢复 xpin 并重启原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             await RunA("--webcam-full-revert", "正在回滚全放开…");
-            await RunA("--status", "刷新状态…");
+            var prev2 = output.Text;
+            await RunA("--status", "刷新状态…", prev2);
         };
         bLocate.Click += async (s, e) =>
         {

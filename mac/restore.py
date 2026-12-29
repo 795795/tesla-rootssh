@@ -42,8 +42,9 @@ def restore():
 
     plan = []
     if st.get("mcu"):
+        # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
         plan.append(("A区 哨兵回放", lambda: mcu_mod.apply()))
-    if st.get("live"):
+    elif st.get("live"):
         plan.append(("A区 实时哨兵", lambda: _live()))
     if st.get("webcam_full"):
         plan.append(("摄像头能力全放开", lambda: mcu_mod.apply_webcam_full()))
