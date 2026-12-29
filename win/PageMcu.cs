@@ -48,6 +48,7 @@ internal static class PageMcu
         var chipFlag = Chip("标志文件", 350, 26); pa.Controls.Add(chipFlag);
         var chipGui = Chip("GUI 守卫", 450, 26); pa.Controls.Add(chipGui);
         var chipLive = Chip("实时哨兵", 540, 26); pa.Controls.Add(chipLive);
+        var liveInfo = Ui.Sub1(""); liveInfo.Location = new Point(632, 30); pa.Controls.Add(liveInfo);
         var bLive = Ui.Btn("实时哨兵", 90); bLive.Location = new Point(500, 66); pa.Controls.Add(bLive);
         var bLiveRevert = Ui.Btn("回滚实时", 90); bLiveRevert.Location = new Point(596, 66); pa.Controls.Add(bLiveRevert);
 
@@ -185,7 +186,7 @@ internal static class PageMcu
         var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
 
         // ── A
-        async void RunA(string arg, string busyText)
+        async Task RunA(string arg, string busyText)
         {
             SetBusy(bsA, spin, true);
             Show(output, busyText);
@@ -202,21 +203,39 @@ internal static class PageMcu
                     ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
                     ChipSet(chipGui, "GUI 守卫", flags.GetValueOrDefault("gui_guarded"));
                     ChipSet(chipLive, "实时哨兵", flags.GetValueOrDefault("live_ready"));
+
+                    // 实时哨兵未就绪时，直接标出是哪一半没满足（run 未去门控挂载 / 摄像头开关没打开）
+                    bool gated = flags.GetValueOrDefault("live_gated_off");
+                    bool cam = flags.GetValueOrDefault("live_cam_dv");
+                    bool ready = flags.GetValueOrDefault("live_ready");
+                    if (ready)
+                    {
+                        liveInfo.Text = "";
+                    }
+                    else
+                    {
+                        liveInfo.Text = $"run 挂载:{(gated ? "是" : "否")}  摄像头开关:{(cam ? "是" : "否")}";
+                        liveInfo.ForeColor = Color.FromArgb(230, 160, 60);
+                        Show(output, output.Text + "\r\n\r\n实时哨兵未就绪：" + (gated
+                            ? "hermes-livestream run 已挂载，但 GUI_mobileCameraAccessEnabled 没读到 true，重试点「实时哨兵」。"
+                            : "hermes-livestream run 还没去门控挂载 —— 点「实时哨兵」或「一键启用」（成功后会自动刷新状态）。"));
+                    }
                 }
             }
             SetBusy(bsA, spin, false);
         }
 
-        bStatus.Click += (s, e) => RunA("--status", "正在读取车机状态…");
-        bApply.Click += (s, e) => RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…");
-        bRevert.Click += (s, e) =>
+        bStatus.Click += async (s, e) => await RunA("--status", "正在读取车机状态…");
+        bApply.Click += async (s, e) => { await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"); await RunA("--status", "刷新状态…"); };
+        bRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚哨兵回放？将还原 GUI 补丁、卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            RunA("--revert", "正在回滚…");
+            await RunA("--revert", "正在回滚…");
+            await RunA("--status", "刷新状态…");
         };
-        bLive.Click += (s, e) => RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…");
-        bLiveRevert.Click += (s, e) => RunA("--live-revert", "正在回滚实时画面…");
+        bLive.Click += async (s, e) => { await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…"); await RunA("--status", "刷新状态…"); };
+        bLiveRevert.Click += async (s, e) => { await RunA("--live-revert", "正在回滚实时画面…"); await RunA("--status", "刷新状态…"); };
         bLocate.Click += async (s, e) =>
         {
             SetBusy(bsA, spin, true);
