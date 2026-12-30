@@ -83,7 +83,7 @@ internal static class PageMcu
         gb.Height = 20 + pb.Height + 12;
         y += (gb.Height - 330);
 
-        var subB = Ui.Sub1("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
+        var subB = Ui.Sub1("六组共用 /home/tesla/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
                          + "每次下发都是绝对目标字节，下发前先核对原版字节，不符即中止。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
 
