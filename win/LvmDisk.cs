@@ -51,9 +51,10 @@ public static class LvmDisk
             string head = System.Text.Encoding.ASCII.GetString(blob, 0, 16);
             bool isLvm = head.StartsWith("#!/bin/sh");
             string ag = System.Text.Encoding.ASCII.GetString(agent, 0, 9);
-            var mb = new byte[1];
-            string marker = UsbDisk.ReadAt(h, 131329L * 512, 1, mb, out _)
-                ? (mb[0] == 0x4C ? "（加载器已运行过：LBA 131329 标记=0x4C）" : $"（LBA 131329 标记=0x{mb[0]:X2}）")
+            // 裸盘读写必须扇区对齐：整扇区读 512 字节再看首字节（读 1 字节会 ERROR_INVALID_PARAMETER）
+            var msec = new byte[512];
+            string marker = UsbDisk.ReadAt(h, 131329L * 512, 512, msec, out _)
+                ? (msec[0] == 0x4C ? "（加载器已运行过：LBA 131329 标记=0x4C）" : $"（LBA 131329 标记=0x{msec[0]:X2}）")
                 : "";
             r.Ok = true;
             r.Msg = (isLvm ? "LBA0 是 LVM 加载器，" : "LBA0 不是 LVM 加载器，")
