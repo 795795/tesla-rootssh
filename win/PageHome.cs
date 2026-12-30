@@ -193,7 +193,9 @@ internal static class PageHome
 
     private static string StatusText()
     {
-        bool h = ServiceMgr.PortUp(8000), s = ServiceMgr.PortUp(2222), t = ServiceMgr.PortUp(2200);
+        // 一次 netstat 取全端口（原来调三次 PortUp，每 2 秒开 3 个 cmd，还都只按子串判）
+        var ps = ServiceMgr.ListeningPorts();
+        bool h = ps.Contains(8000), s = ps.Contains(2222), t = ps.Contains(2200);
         return $"HTTP 8000：{(h ? "正常" : "未启动")}   |   反向 SSH 2222：{(s ? "正常" : "未启动")}   |   车机隧道 2200：{(t ? "已连通" : "未连接")}";
     }
 

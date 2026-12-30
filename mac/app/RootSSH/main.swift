@@ -1034,6 +1034,30 @@ struct ConfigView: View {
     }
 }
 
+// onKeyPress 是 macOS 14+ API；低系统（13）上退化为无上下键历史但不影响输入
+struct CmdHistoryKeys: ViewModifier {
+    @Binding var input: String
+    @Binding var hi: Int
+    let history: [String]
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content
+                .onKeyPress(.upArrow) {
+                    if hi < history.count { hi += 1; input = history[hi - 1] }
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    if hi > 1 { hi -= 1; input = history[hi - 1] } else { hi = 0; input = "" }
+                    return .handled
+                }
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - ③ 自定义命令
 struct CmdView: View {
     @ObservedObject var backend: Backend
@@ -1058,14 +1082,7 @@ struct CmdView: View {
                 TextField("输入车机命令，如：cat /proc/version", text: $input)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { send() }
-                    .onKeyPress(.upArrow) {
-                        if hi < backend.cmdHistory.count { hi += 1; input = backend.cmdHistory[hi - 1] }
-                        return .handled
-                    }
-                    .onKeyPress(.downArrow) {
-                        if hi > 1 { hi -= 1; input = backend.cmdHistory[hi - 1] } else { hi = 0; input = "" }
-                        return .handled
-                    }
+                    .modifier(CmdHistoryKeys(input: $input, hi: $hi, history: backend.cmdHistory))
                 Button { send() } label: { Label("发送 (Enter)", systemImage: "paperplane.fill") }
                     .buttonStyle(.borderedProminent)
                     .disabled(input.isEmpty || !backend.tunnelUp)
