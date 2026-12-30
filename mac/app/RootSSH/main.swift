@@ -535,6 +535,23 @@ extension Backend {
         await mcuRefresh()
     }
 
+    /// 开摄像头不闪灯：headlightTimerTick 入口短路（31 c0 c3），只关「开摄像头那一下」的闪灯。
+    func mcuNoflash() async {
+        mcuBusy = true; mcuMsg = "正在关掉开摄像头时的闪灯（短路 headlightTimerTick 入口）…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--noflash"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    func mcuNoflashRevert() async {
+        mcuBusy = true; mcuMsg = "正在回滚不闪灯…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--noflash-revert"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
     // MARK: EAP（eap_mod.py）
     func eapRefresh() async {
         eapBusy = true; defer { eapBusy = false }
@@ -1360,6 +1377,9 @@ struct MCUView: View {
                              + "把标志文件删掉（标志文件过一会儿变灰 → App 看不了远程视频）。"
                              + "实时哨兵另去 hermes-livestream 的 is-factory-gated 门控，"
                              + "并把 hasWebcamFeature 置真、GUI_mobileCameraAccessEnabled 置 true。"
+                             + "「不闪灯」：WebcamCommandHandler::headlightTimerTick 入口 3 字节换成 "
+                             + "xor eax,eax; ret（按符号名定位，跟本区共用 QtCarServer 副本）——"
+                             + "只关开摄像头那一下的闪灯，接近灯 / 回家照明 / 远光 / 转向灯原厂不动。"
                              + "（参考 981773252/tesla-cn-live-camera-mod）")
                             .font(.caption).foregroundStyle(.secondary)
 
@@ -1371,6 +1391,7 @@ struct MCUView: View {
                             chip(flags["gui_guarded"] as? Bool ?? false, "GUI 守卫")
                             chip(flags["live_ready"] as? Bool ?? false, "实时哨兵")
                             chip(flags["webcam_full_ready"] as? Bool ?? false, "能力全放开")
+                            chip(flags["noflash_ready"] as? Bool ?? false, "不闪灯")
                             Spacer()
                             Button { Task { await backend.mcuRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
@@ -1408,6 +1429,21 @@ struct MCUView: View {
                             }.disabled(backend.mcuBusy || !backend.tunnelUp)
 
                             if backend.mcuBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.mcuNoflash() } } label: {
+                                Label("不闪灯", systemImage: "light.beacon.max")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.mcuNoflashRevert() } } label: {
+                                Label("回滚不闪灯", systemImage: "light.beacon.max.fill")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Text("headlightTimerTick 入口 3 字节换 31 c0 c3（xor eax,eax; ret，按符号名定位）——"
+                                 + "只关开摄像头那一下的闪灯；接近灯 / 回家照明 / 远光 / 转向灯原厂不动。")
+                                .font(.caption2).foregroundStyle(.secondary)
                             Spacer()
                         }
 
