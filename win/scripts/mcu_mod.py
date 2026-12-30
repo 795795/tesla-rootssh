@@ -395,10 +395,13 @@ def _sym_index(ds, st_name):
     return None
 
 
-def _sym_off(path, lay, sym):
-    """符号名 → 文件偏移的入口地址 + 原始 6 字节。
+def _sym_off(path, lay, sym, n=32):
+    """符号名 → 文件偏移的入口地址 + 入口前 n 字节（默认 32 字节）。
 
-    返回 (dict, err)。dict = {"off", "old", "size", "vaddr", "sym"}。
+    以前固定只读 6 字节，导致 12 字节 old（如 theater[0]）永远无法重定位；
+    现在按需读取足够长度，调用方按自己补丁的 old 长度截取。
+    返回 (dict, err)。dict = {"off", "old", "size", "vaddr", "sym"}，old 为实际读到的
+    hex 字符串（可能短于 n，调用方需自行校验长度）。
     """
     dynstr = lay["secs"].get(".dynstr")
     dynsym = lay["secs"].get(".dynsym")
@@ -434,8 +437,13 @@ def _sym_off(path, lay, sym):
     off = _v2f(lay, st_value)
     if off is None:
         return None, "%s 的地址 0x%X 不在任何 PT_LOAD 段内" % (sym, st_value)
-    old = _rd(path, off, 6)
-    if old is None or len(old) < 6:
+    try:
+        n = int(n)
+    except Exception:
+        n = 32
+    n = max(1, n)
+    old = _rd(path, off, n)
+    if old is None or len(old) < 1:
         return None, "读 %s 入口字节失败" % sym
     return {"off": off, "old": old.hex(), "size": st_size, "vaddr": st_value,
             "sym": sym}, None
@@ -457,6 +465,12 @@ def _gui_locate(syms=None, path=None):
         r, err = _sym_off(path, lay, sym)
         if r is None:
             return {"ok": False, "msg": err}
+        if len(r.get("old") or "") < 12:
+            return {"ok": False,
+                    "msg": "%s 入口字节读取不足 6 字节（实得 %d 位 hex）"
+                           % (sym, len(r.get("old") or ""))}
+        r = dict(r)
+        r["old"] = (r.get("old") or "")[:12]   # 保持旧契约：入口 6 字节
         out[key] = r
     return dict(ok=True, **out)
 
@@ -475,8 +489,11 @@ def _locate_qcs_patches():
         r, err = _sym_off(BINPATH, lay, sym)
         if r is None:
             return None, "%s：%s" % (what, err)
+        if len(r.get("old") or "") < 12:
+            return None, ("%s：%s 入口字节读取不足 6 字节（实得 %d 位 hex）"
+                          % (what, sym, len(r.get("old") or "")))
         out.append({"id": i, "what": what, "offset": r["off"],
-                    "old": r["old"], "new": ENTRY_TRUE5, "sym": sym})
+                    "old": (r["old"] or "")[:12], "new": ENTRY_TRUE5, "sym": sym})
     return out, None
 
 
@@ -491,6 +508,7 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
     if lay is None:
         return None, "读取 %s 的 ELF 表失败" % path
     plan = []
+    missing = []
     for name, sym in targets:
         if name in skip_names:
             plan.append((name, None, None, "skip(guard)"))
@@ -498,6 +516,12 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
         r, err = _sym_off(path, lay, sym)
         if r is None:
             plan.append((name, None, None, "miss: " + err))
+            missing.append({"name": name, "sym": sym, "error": err})
+            continue
+        if len(r.get("old") or "") < 10:
+            err = "%s 入口字节读取不足 5 字节（实得 %d 位 hex）" % (sym, len(r.get("old") or ""))
+            plan.append((name, None, None, "miss: " + err))
+            missing.append({"name": name, "sym": sym, "error": err})
             continue
         tgt = ENTRY_FALSE5 if name in false_names else ENTRY_TRUE5
         cur5 = (r["old"] or "")[:10]
@@ -505,6 +529,12 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
             plan.append((name, r["off"], tgt, "already"))
         else:
             plan.append((name, r["off"], tgt, "write"))
+
+    skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan if st == "skip(guard)" or st.startswith("miss")]
+    if missing:
+        # 有符号缺失：整份文件一处都不写，避免把半成品挂到车机
+        return {"ok": False, "written": [], "skipped": skipped, "missing": missing,
+                "aborted": "符号缺失，未写入任何补丁"}, None
 
     cmds = [hexdd_at(path, off, tgt) for (n, off, tgt, st) in plan if st == "write"]
     if cmds:
@@ -526,8 +556,9 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
                 got[int(p[0][1:])] = p[1].lower()
     written = [{"name": n, "off": off, "ok": got.get(i) == tgt, "bytes": got.get(i)}
                for i, (n, off, tgt) in enumerate(todo)]
-    skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan if st == "skip(guard)" or st.startswith("miss")]
-    return {"ok": all(x["ok"] for x in written), "written": written, "skipped": skipped}, None
+    # 缺失符号不能被静默跳过而误报成功：记录进 missing，并让 ok=False（调用方据此明确失败）
+    return {"ok": all(x["ok"] for x in written) and not missing,
+            "written": written, "skipped": skipped, "missing": missing}, None
 
 
 def _gui_meta():
@@ -583,12 +614,18 @@ def gui_guard_active():
     return all(cur[i] == ents[i][2] for i in range(len(ents)))
 
 
-def _cg_patches_in_use():
-    """B 区库补丁组是否还有 CG（libQtCarGUI）补丁字节在生效（决定能不能卸挂载）。"""
+def _lib_patches_in_use(var):
+    """B 区库补丁组是否还有指定库（CG / CV / CU）补丁字节在生效（决定能不能卸挂载）。"""
     try:
         import car_patch
     except Exception:
         return True
+    # 跨进程调用时 _PROFILE 可能还是默认值：先按车机当前库尺寸刷新，避免 _probe
+    # 按 default 取 BT 而 _eff_patches 按 fsd-cn 解释导致读写错位
+    try:
+        car_patch._refresh_profile(sorted(car_patch.FILES))
+    except Exception:
+        pass
     ids = [g for g in car_patch.ALL_IDS if car_patch.KINDS[g] == "lib"]
     d, _err = car_patch._probe(ids)
     if d is None:
@@ -596,12 +633,22 @@ def _cg_patches_in_use():
     for gid in ids:
         # 用 _eff_patches：换构建（fsd-cn）时补丁偏移是符号重定位后的，不能看内置偏移
         for i, p in enumerate(car_patch._eff_patches(gid)):
-            if p["var"] != "CG":
+            if p["var"] != var:
                 continue
             cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
             if cur == p["new"].lower():
                 return True
     return False
+
+
+def _cg_patches_in_use():
+    """B 区库补丁组是否还有 CG（libQtCarGUI）补丁字节在生效（决定能不能卸挂载）。"""
+    return _lib_patches_in_use("CG")
+
+
+def _cv_patches_in_use():
+    """B 区库补丁组是否还有 CV（libQtCarVAPI）补丁字节在生效（决定能不能卸挂载）。"""
+    return _lib_patches_in_use("CV")
 
 
 GUI_PATCHES = 3   # has 跳转 / enabled 入口 / WebcamSwitch premium 跳转
@@ -881,15 +928,18 @@ def revert_gui(stop_svc=True):
     ents = _gui_entries(m)
     if not ents:
         if _is_mounted(GUI_LIB) and not _cg_patches_in_use():
+            steps.append({"step": "还原 GUI 侧补丁", "ok": True,
+                          "detail": "无 GUI 守卫记录，但 libQtCarGUI 已挂载且 B 区未占用，执行卸载清理"})
             if stop_svc:
                 ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % GUI_SVC, timeout=30)
             uok, udet = _umount_all(GUI_LIB)
             ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (GUI_COPY, GUI_GUARD), timeout=60)
-            steps.append({"step": "卸载并清理 libQtCarGUI 副本（无守卫记录）", "ok": uok and ok,
+            steps.append({"step": "卸载并清理 libQtCarGUI 副本", "ok": uok and ok,
                           "detail": "%s；%s" % (udet, (o or e).strip()[:120])})
-            if stop_svc:
-                ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; echo up" % (GUI_SVC, GUI_SVC),
-                       timeout=60)
+            ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
+                              "sv status %s 2>/dev/null | head -1"
+                              % (GUI_SVC, GUI_SVC, GUI_SVC), timeout=90)
+            steps.append({"step": "重启 qtcar（GUI）", "ok": ok, "detail": (o or e).strip()})
             return steps
         steps.append({"step": "还原 GUI 侧补丁", "ok": True, "detail": "无 GUI 守卫记录，跳过"})
         return steps
@@ -999,8 +1049,8 @@ def apply_live(do_restart=True, defer_restart=False):
                       "detail": "deferred"})
         return steps, True
     cmd = ("i=0; ok=0; while [ $i -lt 10 ]; do "
-           "sdv %s true >/dev/null 2>&1; sleep 1; "
-           "v=$(lv %s 2>/dev/null); case \"$v\" in *true*) ok=1; break;; esac; "
+           "/usr/local/bin/sdv %s true >/dev/null 2>&1; sleep 1; "
+           "v=$(/usr/local/bin/lv %s 2>/dev/null); case \"$v\" in *true*) ok=1; break;; esac; "
            "i=$((i+1)); done; echo \"cam=$ok\"" % (CAM_DV, CAM_DV))
     ok, o, e = ssh_ok(cmd, timeout=60)
     steps.append({"step": "打开 %s" % CAM_DV, "ok": "cam=1" in (o or ""),
@@ -1020,7 +1070,7 @@ def revert_live():
         steps.append({"step": "卸载 hermes-livestream run", "ok": uok, "detail": udet})
     ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (HL_PATCHED, HL_ORIG), timeout=30)
     steps.append({"step": "清理 hermes-livestream 副本", "ok": ok, "detail": (o or e).strip()})
-    ok, o, e = ssh_ok("sdv %s false; echo done" % CAM_DV, timeout=30)
+    ok, o, e = ssh_ok("/usr/local/bin/sdv %s false; echo done" % CAM_DV, timeout=30)
     steps.append({"step": "关闭 %s" % CAM_DV, "ok": ok, "detail": (o or e).strip()})
     note_state("live", False)
     return steps
@@ -1089,13 +1139,6 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
         # 可执行文件副本必须保留 +x（否则 bind-mount 后 qtcar-carserver 起不来）；.so 用 644。
         # 共享副本已存在就复用（可能已打上 A 区守卫 / B 区补丁，不能重 cp 覆盖）。
         mode = "755" if orig == BINPATH else "644"
-        cpok, cpo, _ = ssh_ok(
-            "mkdir -p /home/tesla/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod %s %s && echo copied; "
-            "else echo exists; fi" % (copy, orig, copy, mode, copy), timeout=180)
-        if not (cpok and ("copied" in (cpo or "") or "exists" in (cpo or ""))):
-            steps.append({"step": "%s 准备副本" % label, "ok": False, "detail": (cpo or "").strip()[:200]})
-            overall = False
-            continue
         stopped_bin = False
         if orig == BINPATH:
             # 副本可能正被运行中的 qtcar-carserver 映射（A 区启用过时）→ 先停再改，否则 dd 会 ETXTBSY
@@ -1103,27 +1146,56 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
             stopped_bin = True
             stopped_bins.append(svc)
             touched.add(svc)
+        cpok, cpo, cpe = ssh_ok(
+            "mkdir -p /home/tesla/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod %s %s && echo copied; "
+            "else echo exists; fi" % (copy, orig, copy, mode, copy), timeout=180)
+        if not (cpok and ("copied" in (cpo or "") or "exists" in (cpo or ""))):
+            steps.append({"step": "%s 准备副本" % label, "ok": False,
+                          "detail": (cpo or cpe or "").strip()[-200:]})
+            overall = False
+            if stopped_bin:
+                rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                                     "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+                steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
+                if svc in stopped_bins:
+                    stopped_bins.remove(svc)
+            break
 
         pr, err = _patch_sym_entries(copy, syms, skip_names=skip, false_names=falses)
         if pr is None:
             steps.append({"step": "%s 打补丁" % label, "ok": False, "detail": err})
             overall = False
             if stopped_bin:
-                # 已经停了服务就一定要拉起来，不管 do_restart（否则车机少一个服务）
-                ssh_ok("sv start %s 2>/dev/null; echo up" % svc, timeout=60)
+                rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                                     "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+                steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
                 if svc in stopped_bins:
                     stopped_bins.remove(svc)
-            continue
+            break
         n_ok = sum(1 for x in pr["written"] if x["ok"])
-        n_miss = len([s for s in pr["skipped"] if s["status"].startswith("miss")])
+        misslist = pr.get("missing") or []
+        if not misslist:
+            misslist = [{"name": s["name"]} for s in pr["skipped"] if s["status"].startswith("miss")]
+        n_miss = len(misslist)
         guardnames = ",".join(s["name"] for s in pr["skipped"] if s["status"] == "skip(guard)")
         detail = "定位+写入 %d 处通过" % n_ok
         if guardnames:
             detail += "；守卫已覆盖跳过：" + guardnames
         if n_miss:
-            detail += "；%d 个符号缺失" % n_miss
+            detail += "；%d 个符号缺失：%s" % (n_miss, ", ".join(
+                (x.get("name") or "?") for x in misslist))
         steps.append({"step": "%s 能力函数打补丁" % label, "ok": pr["ok"], "detail": detail})
         overall = overall and pr["ok"]
+        if not pr["ok"]:
+            # 符号缺失 / 打补丁校验失败：不挂载半成品，只把停过的服务拉回来
+            if stopped_bin:
+                rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                                     "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+                steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
+                if svc in stopped_bins:
+                    stopped_bins.remove(svc)
+            break
+
         touched.add(svc)
 
         # 已挂着同一份副本才跳过；若挂着别处（如旧路径 /var/car-menu）先卸掉再切新副本
@@ -1151,6 +1223,12 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
                           "detail": (ro or re_).strip()})
             stopped_bins.remove(svc)
 
+    if not overall:
+        bad = [s for s in steps if not s["ok"]]
+        return _done({"ok": False,
+                      "msg": ("有步骤失败：%s" % ", ".join(s["step"] for s in bad)) if bad else "有步骤失败",
+                      "steps": steps})
+
     ok, o, e = ssh_ok(
         "mkdir -p /tmp/dashcam; printf '\\n' > %s; printf '\\n' > %s; "
         "chown tesla:tesla %s %s 2>/dev/null; chmod 770 %s %s; echo created"
@@ -1160,8 +1238,8 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
     if deferred:
         steps.append({"step": "持久开关（sdv，延后到统一重启后）", "ok": True, "detail": "deferred"})
     else:
-        ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true && sdv GUI_CamViewerServiceEnabled true "
-                          "&& echo sdv_ok", timeout=40)
+        ok, o, e = ssh_ok("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true && "
+                          "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
         steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
                       "detail": (o or e).strip()[-200:]})
 
@@ -1193,24 +1271,27 @@ def _lib_in_use_by_groups(var):
 
 
 def revert_webcam_full():
-    """回滚全能力放开：先单独卸 VAPI（revert() 不管它），再走完整回滚。
-    最后必须把 qtcar-vehicle 拉起来（revert() 只重启 qtcar-carserver/qtcar）。"""
+    """回滚全能力放开：先处理 VAPI（revert() 不管它），再走完整回滚。
+    最后必须把 qtcar-vehicle 拉起来（revert() 只重启 qtcar-carserver/qtcar）。
+    B 区库补丁组还在用 CV 副本时，保留挂载与副本，不能卸不能删。"""
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
-    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
-    steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
-    if _is_mounted(VAPI_LIB):
-        uok, udet = _umount_all(VAPI_LIB)
-        steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
-    # 只有 B 区也没在用 VAPI 副本时才删它（否则会把 B 区补丁一起抹掉）
-    if _lib_in_use_by_groups("CV"):
-        steps.append({"step": "保留 libQtCarVAPI 副本（B 区库补丁组仍在使用）", "ok": True, "detail": VAPI_COPY})
+    cv_in_use = _cv_patches_in_use() or _lib_in_use_by_groups("CV")
+    if cv_in_use:
+        steps.append({"step": "保留 libQtCarVAPI 挂载与副本", "ok": True,
+                      "detail": "B 区库补丁组仍在使用 libQtCarVAPI（CV）"})
     else:
+        ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
+        steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
+        if _is_mounted(VAPI_LIB):
+            uok, udet = _umount_all(VAPI_LIB)
+            steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
         ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
         steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
     rv = revert()
     steps.extend(rv.get("steps", []))
-    # 停过 qtcar-vehicle 就得拉起来（revert() 只重启 qtcar-carserver/qtcar）；
-    # 若 B 区库组仍在用 VAPI，revert() 之后它还得继续跑，不能留成 stopped。
+    # 停过 qtcar-vehicle（或 revert 后它可能已停）都得拉起来；B 区还在用 VAPI 时更要保证它继续跑
     ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
                       "sv status %s 2>/dev/null | head -1" % (VAPI_SVC, VAPI_SVC, VAPI_SVC), timeout=90)
     steps.append({"step": "重启 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
@@ -1875,9 +1956,9 @@ def status():
         "echo \"sv=$(sv list 2>/dev/null | grep -c . )\";"
         "echo \"hlmount=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "echo \"hlrun=$(sv status %s 2>/dev/null | head -1)\";"
-        "echo \"camdv=$(lv %s 2>/dev/null || echo NA)\";"
+        "echo \"camdv=$(/usr/local/bin/lv %s 2>/dev/null || echo NA)\";"
         "echo \"vapim=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
-        "sdv 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
+        "/usr/local/bin/ldvs 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
         "echo '__END__'"
     ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV, VAPI_LIB)
 
@@ -2068,8 +2149,8 @@ def apply(patches=None, do_restart=True, defer_restart=False):
 
     # 8) 持久开关（defer_restart 时车机服务还没起来，延后到统一重启后再写）
     if not deferred:
-        ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true && "
-                          "sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
+        ok, o, e = ssh_ok("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true && "
+                          "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
         steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
                       "detail": (o or e).strip()[-300:]})
     else:
@@ -2119,8 +2200,8 @@ def revert():
         ("恢复 xpin", None),  # 用 xpin_on()：无模块时跳过
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
                    "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
-        ("还原配置开关", "sdv FEATURE_CamViewerServiceEnabled false; "
-                    "sdv GUI_CamViewerServiceEnabled false; echo done"),  # 还原走 best-effort，不因缺失失败
+        ("还原配置开关", "/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled false; "
+                    "/usr/local/bin/sdv GUI_CamViewerServiceEnabled false; echo done"),  # 还原走 best-effort，不因缺失失败
     ]
     for name, c in cmds:
         if c is None:

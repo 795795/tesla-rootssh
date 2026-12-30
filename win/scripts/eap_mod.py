@@ -40,7 +40,9 @@ LDVS = "/usr/local/bin/ldvs"
 # AMD 2026.26.300.12: writing VAPI_autopilot triggers CarConfigChangeProcessRestarter.
 # Patch only the exact known build; the library is stripped and exports restartProcess.
 AMD30012_LIB = "/usr/tesla/UI/lib/libQtCarUtils.so.1.0.0"
-AMD30012_COPY = "/var/car-menu/libUtils.patch"
+# 独立副本：不与 B 区 summon 组的共享 /home/tesla/car-menu/libUtils.patch 混用
+# （summon 组整份 cp 重置/回滚删副本时会动那份文件；EAP 补丁只是 restartProcess 首字节 c3）
+AMD30012_COPY = "/home/tesla/car-menu/libUtils.eap.patch"
 AMD30012_ORIG_SHA = "0f23fb29509982e93ddf5154e62deef08fbb36fe612ca1d5972e29c869e6d849"
 AMD30012_PATCHED_SHA = "677d92e1b98523e7076478f5a71621f867171877a432b98a476e2fa6ad6d1fa1"
 AMD30012_RESTART_OFF = 4704928  # 0x47caa0; symbol CarConfigChangeProcessRestarter::restartProcess at VMA 0x47daa0
@@ -201,14 +203,20 @@ def _amd30012_prepare():
     Writing VAPI_autopilot=Enhanced makes QtCar restart itself, which reverts the
     value and creates a loop.  Patch restartProcess() to ret and bind-mount a
     copy.  Return True only when the target library is the known AMD 300.12 build.
+
+    副本固定放 /home/tesla/car-menu/libUtils.eap.patch：/var 是易失/小分区，且
+    mcu_mod.legacy_cleanup() 会把 /var/car-menu 下的挂载卸掉并整目录删除（B 区/一键
+    恢复每轮都会跑）→ 放 /var 会被自己人清掉，重启后也失效。与 B 区 summon 组共享的
+    libUtils.patch 分开命名，避免两边互相覆盖/删除。副本哈希不是补丁后哈希时重做。
     """
     cmd = (
         "H=$(sha256sum %s 2>/dev/null | awk '{print $1}'); "
         "if [ \"$H\" = '%s' ]; then "
-        "mkdir -p /var/car-menu; "
-        "[ -f %s ] || cp -f %s %s; "
+        "mkdir -p /home/tesla/car-menu; "
+        "if [ \"$(sha256sum %s 2>/dev/null | awk '{print $1}')\" != '%s' ]; then "
+        "cp -f %s %s && "
         "printf '\\303' | dd of=%s bs=1 seek=%d conv=notrunc 2>/dev/null; "
-        "chmod 755 %s; "
+        "fi; chmod 755 %s; "
         "elif [ \"$H\" = '%s' ]; then true; "
         "else echo OTHER; exit 0; fi; "
         "echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null; "
@@ -216,8 +224,9 @@ def _amd30012_prepare():
         "[ -f %s ] && mount --bind %s %s && "
         "mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null; "
         "fi; echo AMD30012"
-    ) % (AMD30012_LIB, AMD30012_ORIG_SHA, AMD30012_COPY, AMD30012_LIB, AMD30012_COPY,
-         AMD30012_COPY, AMD30012_RESTART_OFF, AMD30012_COPY, AMD30012_PATCHED_SHA,
+    ) % (AMD30012_LIB, AMD30012_ORIG_SHA, AMD30012_COPY, AMD30012_PATCHED_SHA,
+         AMD30012_LIB, AMD30012_COPY, AMD30012_COPY, AMD30012_RESTART_OFF, AMD30012_COPY,
+         AMD30012_PATCHED_SHA,
          AMD30012_LIB, AMD30012_COPY, AMD30012_COPY, AMD30012_LIB, AMD30012_LIB)
     ok, out, err = ssh_ok(cmd, timeout=60)
     return ok and "AMD30012" in (out or ""), (out or err).strip()

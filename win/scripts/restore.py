@@ -192,7 +192,7 @@ def restore():
     groups = st.get("groups") or []
     has_mcu = bool(st.get("mcu"))
     has_live = bool(st.get("live"))
-    has_noelon = "noelon" in groups
+    has_noelon = ("noelon" in groups) or bool(st.get("noelon"))
 
     # 清理旧路径 /var/car-menu（老版本副本 + 旧挂载源），释放 /var 空间并避免挂载错位
     try:
@@ -202,6 +202,13 @@ def restore():
     if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
         steps.append({"step": "清理旧路径 /var/car-menu", "ok": bool(lg.get("ok")),
                       "detail": (lg.get("detail") or "")[:200]})
+
+    warnings = []
+    if has_noelon and (has_mcu or has_live):
+        warn = ("冲突提示：状态同时记录了 noelon（会禁用 hermes-livestream）与 "
+                "哨兵回放/实时哨兵，实时画面可能被 noelon 桩脚本挡住，建议二选一。")
+        warnings.append(warn)
+        steps.append({"step": "冲突检查（noelon 与实时哨兵）", "ok": True, "detail": warn})
 
     results = []
     modules = []
@@ -214,6 +221,15 @@ def restore():
             r = {"ok": False, "msg": str(e)}
         ok = bool(r.get("ok"))
         d = r.get("msg") or ""
+        # 构建下整组安全跳过（例如 fsd-cn 的 summon 全部条目未适配）不算恢复失败
+        if not ok and r.get("all_skipped"):
+            steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
+            warnings.append("%s 在当前构建安全跳过（未写入）" % name)
+            results.append(r)
+            return r
+        if r.get("skipped"):
+            subs = car_patch._skipped_summary(r["skipped"])
+            warnings.append("%s 安全跳过 %d 项：%s" % (name, len(r["skipped"]), subs))
         modules.append(name)
         # 按实际写入/挂载的模块动态收集受影响服务（未挂载/未停服的不触发重启）
         for s in (r.get("services") or []):
@@ -262,10 +278,12 @@ def restore():
         run_step("B区 禁用后台服务", lambda: car_patch.apply_noelon())
 
     bad = [s["step"] for s in steps if not s["ok"]]
-    return {"ok": not bad, "steps": steps,
-            "msg": "已恢复 %d 个模块" % len(modules) if not bad
-                   else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)),
-            "modules": modules}
+    msg = ("已恢复 %d 个模块" % len(modules) if not bad
+           else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)))
+    if warnings:
+        msg += "；" + " ".join(warnings)
+    return {"ok": not bad, "steps": steps, "msg": msg,
+            "modules": modules, "warnings": warnings}
 
 
 def _live(do_restart=True, defer_restart=False):
