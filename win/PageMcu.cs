@@ -81,9 +81,9 @@ internal static class PageMcu
         var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 200 };
         gb.Controls.Add(pb);
 
-        var subB = Ui.Sub1("各库补丁组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
-                         + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
-                         + "不符即中止；fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
+        var subB = Ui.Sub1("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠，各自启用 / 回滚互不影响）；"
+                         + "每次下发都是绝对目标字节并先核对原版字节，不符即中止；"
+                         + "fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
         int subBH = subB.PreferredHeight;
         int bStatusY = subBH + 8;
@@ -602,10 +602,6 @@ internal static class PageMcu
             "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（双构建适配：fsd-cn 为 SSE 指令流，按原厂反汇编定位两处 float 写入与 Utils quit 调用站点）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
-        yield return ("extras", "本车额外可用功能（符号定位）",
-            "按 .dynsym 符号重定位（原版与 fsd-cn 双构建通用）：副驾出风关闭 / 牵引力控制滑块 / 智能换挡 / TLSSC 红绿灯 5 项 / 屏蔽 OTA 更新门控。");
-        yield return ("media", "剧场核心 + OTA 图标隐藏（符号定位）",
-            "按 .dynsym 符号定位（双构建通用）：剧场可点 / 全挡位播放 / 挡内全屏 3 个判定恒 true；软件更新状态栏/图标更新 3 个 UI 方法置空。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
             "把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }

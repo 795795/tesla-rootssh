@@ -1547,9 +1547,9 @@ struct MCUView: View {
                 // ───────────────────────── B. 库补丁组
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("八组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
-                             + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
-                             + "不符即中止；fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
+                        Text("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠，各自启用 / 回滚互不影响）；"
+                             + "每次下发都是绝对目标字节并先核对原版字节，不符即中止；"
+                             + "fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack {
@@ -1647,6 +1647,7 @@ struct MCUView: View {
                             Text("≥ 3 条").tag(3)
                         }
                         .pickerStyle(.segmented).frame(maxWidth: 420)
+                        .disabled(!(srFlags["junc_supported"] as? Bool ?? true))
                         .help("左右车道数之和达到该值、且停止线距离在 0~25 m 时，自动切 SR 鸟瞰视角")
 
                         HStack(spacing: 10) {
