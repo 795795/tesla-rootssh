@@ -66,7 +66,6 @@ public static class LvmDisk
     }
 
     public static UsbDisk.OpResult Write(int index, byte[] image, bool allowSystem = false)
-
     {
         var r = new UsbDisk.OpResult();
         if (index == 0 && !allowSystem) { r.Msg = "拒绝写磁盘 0（系统盘）。请插入 U 盘后重选。"; return r; }
