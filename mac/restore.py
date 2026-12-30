@@ -41,19 +41,30 @@ def restore():
     if not mcu_mod.tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做 U 盘 Root + 启动服务）"}
 
+    groups = st.get("groups") or []
+    has_mcu = bool(st.get("mcu"))
+    has_live = bool(st.get("live"))
+    has_noelon = ("noelon" in groups) or bool(st.get("noelon"))
+    warnings = []
+    if has_noelon and (has_mcu or has_live):
+        warn = ("冲突提示：状态同时记录了 noelon（会禁用 hermes-livestream）与 "
+                "哨兵回放/实时哨兵，实时画面可能被 noelon 桩脚本挡住，建议二选一。")
+        warnings.append(warn)
+        steps.append({"step": "冲突检查（noelon 与实时哨兵）", "ok": True, "detail": warn})
+
     plan = []
-    if st.get("mcu"):
+    if has_mcu:
         # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
         plan.append(("A区 哨兵回放", lambda: mcu_mod.apply()))
-    elif st.get("live"):
+    elif has_live:
         plan.append(("A区 实时哨兵", lambda: _live()))
     if st.get("webcam_full"):
         plan.append(("摄像头能力全放开", lambda: mcu_mod.apply_webcam_full()))
-    if st.get("noflash") and not st.get("mcu"):
+    if st.get("noflash") and not has_mcu:
         # A 区 apply() 共享副本被重置时会自己补回不闪灯字节（第 4b 步），所以 mcu 在就不用单跑；
         # 单开「能力全放开」/ 只单开不闪灯时，共享副本是新建的，得单独打一次。
         plan.append(("不闪灯", lambda: mcu_mod.apply_noflash()))
-    for gid in (st.get("groups") or []):
+    for gid in groups:
         if gid == "noelon":
             plan.append(("B区 禁用后台服务", lambda: car_patch.apply_noelon()))
         elif gid in car_patch.KINDS:
@@ -71,13 +82,24 @@ def restore():
             r = {"ok": False, "msg": str(e)}
         ok = bool(r.get("ok"))
         d = r.get("msg") or ""
+        # 构建下整组安全跳过（例如 fsd-cn 的 summon 全部条目未适配）不算恢复失败
+        if not ok and r.get("all_skipped"):
+            steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
+            warnings.append("%s 在当前构建安全跳过（未写入）" % name)
+            results.append(r)
+            continue
+        if r.get("skipped"):
+            subs = car_patch._skipped_summary(r["skipped"])
+            warnings.append("%s 安全跳过 %d 项：%s" % (name, len(r["skipped"]), subs))
         steps.append({"step": name, "ok": ok, "detail": d[:200]})
         results.append(r)
     bad = [s["step"] for s in steps if not s["ok"]]
-    return {"ok": not bad, "steps": steps,
-            "msg": "已恢复 %d 个模块" % len(plan) if not bad
-                   else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)),
-            "modules": [n for n, _ in plan]}
+    msg = ("已恢复 %d 个模块" % len(plan) if not bad
+           else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)))
+    if warnings:
+        msg += "；" + " ".join(warnings)
+    return {"ok": not bad, "steps": steps, "msg": msg,
+            "modules": [n for n, _ in plan], "warnings": warnings}
 
 
 def _live():
