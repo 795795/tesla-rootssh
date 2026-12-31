@@ -29,18 +29,18 @@ mkdir -p "$SCRIPTS"
 cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
    usbdisk.py netinfo.py make_fixip.py make_usb.py car_config.py catalog.tsv \
    mcu_mod.py qtcarserver.py car_patch.py tesla_groups.py \
-   sr_enhance.py lane_smooth_data.py eap_mod.py restore.py trs_state.py \
+   sr_enhance.py lane_smooth_data.py eap_mod.py restore.py trs_state.py usb_mode_switch.py \
    lvm_usb.py "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
 cp -R lvm "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."
-.venv/bin/pip install -q --target "$SCRIPTS/_vendor" asyncssh
+.venv/bin/pip install -q --target "$SCRIPTS/_vendor" asyncssh==2.21.1 capstone pyelftools
 find "$SCRIPTS/_vendor" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 
 echo "[4/5] Info.plist + 图标 ..."
-cp app/Info.plist "$APP/Contents/Info.plist"
-cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp app/RootSSH/Info.plist "$APP/Contents/Info.plist"
+cp ../assets/mac-AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 echo "[5/5] 签名（持久证书，保证 TCC 授权跨版本有效）..."
 if [ -x "$(dirname "$0")/sign.sh" ]; then

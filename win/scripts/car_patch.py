@@ -5,7 +5,7 @@ vent / theater / drivemodes / otahide / summon / fsd 六组共用 /home/tesla/ca
 副本 + bind-mount 覆盖 /usr 原件，所以不能各自独占文件：本引擎每组只改自己那
 几处字节（绝对目标值），启用 / 回退互不影响，也不动 /usr 原件。
 
-noelon 是另一类：17 个后台服务换成 sleep 桩 + odin 三个网络脚本改名（非二进制）。
+noelon 是另一类：把实际存在的后台服务（保留 hermes-livestream 给实时画面）换成 sleep 桩 + odin 三个网络脚本改名（非二进制）。
 
 子命令：
   --list                 组清单（id / title / desc / kind）
@@ -25,7 +25,7 @@ from tesla_groups import GROUPS, BY_ID, FILES, XPIN  # noqa: E402
 # ---------------------------------------------------------------- no-elon 常量
 NOELON_SVCS = [
     "hermes-teleforce", "service-shell", "screenshare", "hermes-grablogs",
-    "hermes-eventlogs", "hermes-historylogs", "hermes-livestream",
+    "hermes-eventlogs", "hermes-historylogs",
     "hermes-dynamic-triggers", "data-upload-manager", "canlogs",
     "urgent-canlogs", "gtw-logger", "drmlognotify", "paniclognotify",
     "crashlognotify", "shell-history-monitor", "bwlogger",
@@ -46,8 +46,8 @@ ALL_IDS = [g["id"] for g in GROUPS] + ["noelon"]
 TITLES = dict([(g["id"], g["title"]) for g in GROUPS])
 TITLES["noelon"] = "禁用后台服务 / 封堵远程执行面"
 DESCS = dict([(g["id"], g["desc"]) for g in GROUPS])
-DESCS["noelon"] = ("把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，"
-                   "缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，"
+DESCS["noelon"] = ("把车机上实际存在的后台 / 日志 / 直播服务（保留 hermes-livestream 给实时画面）"
+                   "的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，"
                    "让远程执行链失效。")
 KINDS = dict([(g["id"], "lib") for g in GROUPS])
 KINDS["noelon"] = "noelon"
@@ -55,9 +55,11 @@ KINDS["noelon"] = "noelon"
 # 构建识别：按共享库大小区分已知构建（原厂 2026.26.200.11 fsd-cn vs 其它/原版构建）。
 # 只用于选择构建感知的补丁表/跳过条目；具体字节仍逐处 old/new/符号校验。
 PROFILE_FSD_CN = "fsd-cn"
+PROFILE_AMD30012 = "amd30012"
 PROFILE_DEFAULT = "default"
 BUILD_SIZES = {
     PROFILE_FSD_CN: {"CG": 79864856, "CV": 13733768, "CU": 5391480},
+    PROFILE_AMD30012: {"CG": 87850936, "CV": 14616344, "CU": 5438072},
 }
 _PROFILE = PROFILE_DEFAULT
 
@@ -72,10 +74,10 @@ def detect_profile(sizes):
             pass
     if not sz:
         return PROFILE_DEFAULT
-    known = BUILD_SIZES[PROFILE_FSD_CN]
-    hit = [k for k in sz if k in known and sz[k] == known[k]]
-    if hit and all(k not in known or sz[k] == known[k] for k in sz):
-        return PROFILE_FSD_CN
+    for name, known in BUILD_SIZES.items():
+        hit = [k for k in sz if k in known and sz[k] == known[k]]
+        if hit and all(k not in known or sz[k] == known[k] for k in sz):
+            return name
     return PROFILE_DEFAULT
 
 
@@ -1215,7 +1217,7 @@ def apply_noelon():
             if len(parts) >= 3 and parts[0] == "__NE__" and parts[1].isdigit() and parts[2].isdigit():
                 exp, stub = int(parts[1]), int(parts[2])
                 break
-    # 17 个目标服务里 fsd-cn 没有 data-upload-manager → 以实际存在的 /etc/sv/$s/run 数为准
+    # 目标服务里 fsd-cn 没有 data-upload-manager → 以实际存在的 /etc/sv/$s/run 数为准
     ok_stub = bool(ok) and exp > 0 and stub == exp
     steps.append({"step": "禁用后台服务（桩脚本）", "ok": ok_stub,
                   "detail": "已桩化 %d/%d 个实际存在的目标服务" % (stub, exp)})

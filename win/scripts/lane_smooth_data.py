@@ -8,7 +8,7 @@
 只有 libApVizGodot.so.1.0.0 的 SHA 与 ORIG_SHA 一致时才可用（换固件要重新核）。
 """
 
-ORIG_SHA = "2b302656634bd2acfbfc0e7c4e16c07c253bddf3503e00a7b60e6acda98faa6d"
+ORIG_SHA = "101d587fafbb410ed6fbe924da815d72eff31f2a24378709fdb97d151fad4f0e"
 PH = 0x280000          # 新段表所在页
 CODE = 0x280300        # .code 虚拟地址
 STATE = 0x243aa0       # .state 虚拟地址

@@ -56,6 +56,7 @@ EAP_FEATURES = [
     ("FEATURE_useWayLaneProb", "true"),
     ("FEATURE_actuallySmartSummonEnabled", "true"),
     ("FEATURE_teslaAutoparkDisabled", "false"),
+    ("VAPI_autopilotBase", "Enhanced"),
 ]
 # 可选开关（eap.conf 打开才保持；默认关）
 EAP_OPTIONAL = [

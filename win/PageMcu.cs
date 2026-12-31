@@ -596,14 +596,20 @@ internal static class PageMcu
             "放开剧场可点与全档位视频播放、挡内剧场全屏按钮（符号定位，双构建通用）；Boombox 9 处双构建适配（fsd-cn 对应 ExternalSpeakerSettings / ExternalSoundDropdown 内站点，跳转距离按该构建布局修正）。");
         yield return ("drivemodes", "加速模式 / 牵引力控制 / TLSSC / 自动换挡 / AP 限速 / USS 十区",
             "牵引力滑块 / TLSSC（GUI+VAPI）/ 自动换挡（GUI+VAPI）/ AP 限速 / USS 十区（符号/双构建表适配）；加速模式 4 处双构建适配，TLSSC 国家批准在 fsd-cn 为显式国家比较（无 1 字节位图），改 isStopsApprovedCountryCode 恒 true 覆盖 CN；USS 十区改回 RUBBERBAND_status 在 fsd-cn 原厂已满足，安全跳过。");
+        yield return ("drivemodes30012", "AMD 300.12 加速 / 牵引力 / TLSSC / 自动换挡 / AP / USS",
+            "按 300.12 .dynsym 重定位的函数入口补丁；仅对 AMD 2026.26.300.12 构建使用。AP/USS 为候选入口。");
+        yield return ("theater30012", "AMD 300.12 剧场 / 全档视频 / 挡内全屏 / Boombox",
+            "300.12 按 .dynsym 重定位剧场三个入口，并附加 boomboxAllowed 候选门控；原 9 处内部 Boombox 站点尚未逐点适配。");
+        yield return ("summon30012", "AMD 300.12 智能召唤距离 10000m",
+            "readDasSmartSummonMessage 的 Travel/Proximity 两处 float 写入固定 10000.0f；配置变化重启已由 EAP 的 Utils 补丁覆盖。");
         yield return ("otahide", "关闭 OTA / 屏蔽更新弹窗与图标",
             "canUpdate 恒返回 0（挡住倒计时与 gostaged）；fsd-cn 4 处按 .dynsym 符号重定位，原版后 3 处为函数内站点（ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged）。");
-        yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
-            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（双构建适配：fsd-cn 为 SSE 指令流，按原厂反汇编定位两处 float 写入与 Utils quit 调用站点）。");
+        yield return ("summon", "智能召唤距离限值 10000m / 配置变化不自动重启",
+            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 10000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（双构建适配：fsd-cn 为 SSE 指令流，按原厂反汇编定位两处 float 写入与 Utils quit 调用站点）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
-            "把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
+            "把车机上实际存在的后台 / 日志 / 直播服务（保留 hermes-livestream 给实时画面）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }
 
     private static string StateText(string s) => s switch
