@@ -7,7 +7,10 @@ enum Paths {
     static var scriptsDir: String { Bundle.main.resourcePath.map { $0 + "/scripts" } ?? "" }
     static let python = "/usr/bin/python3"
     static var vendor: String { scriptsDir + "/_vendor" }
-    static var sshKey: String { scriptsDir + "/ssh/id_tesla" }
+    /// 本机生成的 id_tesla（不在仓库 / 发布物里，见 sshkey.py）
+    static var sshKey: String {
+        NSHomeDirectory() + "/Library/Application Support/TeslaRootSSH/ssh/id_tesla"
+    }
 }
 
 // MARK: - 数据模型
@@ -498,7 +501,7 @@ extension Backend {
 extension Backend {
     // 车机上执行（经反向 SSH 隧道 2200）
     func ssh(_ inner: String) async -> (Int32, String) {
-        let s = "cd \(Backend.q(Paths.scriptsDir)) && ssh -i ssh/id_tesla -p 2200 " +
+        let s = "ssh -i \(Backend.q(Paths.sshKey)) -p 2200 " +
                 "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 " +
                 "root@127.0.0.1 \(Backend.q(inner))"
         return await Backend.runAsync(s)

@@ -31,7 +31,7 @@ if os.name == "nt":
             pass
 else:
     BACKUP = os.path.expanduser("~/Library/Application Support/TeslaRootSSH/backups")
-SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
+import sshkey  # 本机生成的 id_tesla（不在仓库里）
 SSH_PORT = "2200"
 
 
@@ -50,7 +50,7 @@ def ssh_run(cmd, timeout=25):
         cand = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe")
         if os.path.exists(cand):
             ssh = cand
-    args = [ssh, "-i", SSH_KEY, "-p", SSH_PORT,
+    args = [ssh, "-i", sshkey.ensure() and sshkey.path("id_tesla"), "-p", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + null,
             "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
             "root@127.0.0.1", cmd]

@@ -1,12 +1,19 @@
 import asyncio
 import logging
 import os
+import sys
+
 import asyncssh
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+import sshkey  # 本机生成的 host_rev_key / id_rev.pub（不在仓库里）
+
 LOG = os.path.join(BASE, "rev_ssh.log")
-HOST_KEY = os.path.join(BASE, "ssh", "host_rev_key")
-AUTH_PUB_FILE = os.path.join(BASE, "ssh", "id_rev.pub")
+sshkey.ensure()
+HOST_KEY = sshkey.path("host_rev_key")
+AUTH_PUB_FILE = sshkey.path("id_rev.pub")
 ALLOWED_PORTS = {2200, 2201}
 with open(AUTH_PUB_FILE, "r", encoding="ascii") as _f:
     AUTHORIZED_PUB = asyncssh.import_public_key(_f.read()).export_public_key()

@@ -19,7 +19,7 @@ mkdir -p /home/tesla/.ssh /root/.ssh /var/run/sshd /tmp
 chmod 755 /var/run/sshd 2>/dev/null
 
 cat > /home/tesla/.ssh/authorized_keys <<'EOF'
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItNlI1mXEKNMuc9B4U1QkN7GiRM4Oardt+uYHjFeo0z
+__AUTHORIZED_KEY__
 
 EOF
 cp /home/tesla/.ssh/authorized_keys /root/.ssh/authorized_keys
@@ -27,20 +27,13 @@ chmod 700 /home/tesla/.ssh /root/.ssh
 chmod 600 /home/tesla/.ssh/authorized_keys /root/.ssh/authorized_keys
 
 cat > /home/tesla/.ssh/id_rev <<'EOF'
------BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACCpIgPbgwjU1FZPQ234yocXWgvwD49/LKlPLNSTFpWjqwAAAIgD2F97A9hf
-ewAAAAtzc2gtZWQyNTUxOQAAACCpIgPbgwjU1FZPQ234yocXWgvwD49/LKlPLNSTFpWjqw
-AAAEDdxXz/tNvUTZUZGW1nEofvJ1EQyy8hvKvf4u2iFFepiakiA9uDCNTUVk9DbfjKhxda
-C/APj38sqU8s1JMWlaOrAAAAAAECAwQF
------END OPENSSH PRIVATE KEY-----
-
+__ID_REV_PRIV__
 EOF
 chmod 600 /home/tesla/.ssh/id_rev
 
 cat > /home/tesla/.ssh/sshd_tesla.conf <<'EOF'
 Port 2222
-ListenAddress 0.0.0.0
+ListenAddress 127.0.0.1
 HostKey /var/etc/ssh/ssh_host_ed25519_key
 HostKey /var/etc/ssh/ssh_host_ecdsa_key
 PermitRootLogin yes

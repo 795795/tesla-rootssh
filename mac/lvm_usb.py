@@ -48,6 +48,11 @@ import sys
 import zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import sshkey  # noqa: E402
+
 LVM_DIR = HERE / "lvm"
 BLOB = LVM_DIR / "B_66030_blob.bin"
 AGENT_TPL = LVM_DIR / "ssh_agent.sh"
@@ -227,9 +232,12 @@ def load_blob():
 
 
 def render_agent(hosts, port):
-    """把 ssh_agent.sh 模板里的 REV_HOSTS / REV_PORT 换成实际值（与 kit build_ssh_variant 同款）。
+    """把 ssh_agent.sh 模板里的 REV_HOSTS / REV_PORT / 密钥占位符换成实际值。
+    密钥来自本机 sshkey（首次运行生成），仓库里只有占位符。
     加载器只读 16 个扇区（8192 字节）：代理超长时从 REV_HOSTS 尾部丢 IP，直到塞得下。"""
     txt = AGENT_TPL.read_text(encoding="utf-8")
+    txt = (txt.replace("__AUTHORIZED_KEY__", sshkey.pubkey("id_tesla"))
+              .replace("__ID_REV_PRIV__", sshkey.privkey("id_rev")))
     hs = (hosts or "").split()
     if any(not re.fullmatch(r"[A-Za-z0-9 .:_-]*", h) for h in hs):
         raise ValueError("--ips 里有非法字符：%r" % hosts)

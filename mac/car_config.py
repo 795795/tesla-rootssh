@@ -21,7 +21,7 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CATALOG = os.path.join(ROOT, "catalog.tsv")
 BACKUP = os.path.expanduser("~/Library/Application Support/TeslaRootSSH/backups")
-SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
+import sshkey  # 本机生成的 id_tesla（不在仓库里）
 SSH_PORT = "2200"
 
 
@@ -34,7 +34,7 @@ def shq(s):
 
 
 def ssh_run(cmd, timeout=25):
-    args = ["ssh", "-i", SSH_KEY, "-p", SSH_PORT,
+    args = ["ssh", "-i", sshkey.ensure() and sshkey.path("id_tesla"), "-p", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
             "root@127.0.0.1", cmd]

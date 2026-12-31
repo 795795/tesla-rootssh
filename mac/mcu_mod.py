@@ -30,7 +30,14 @@ import argparse
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
+import sshkey  # noqa: E402  （本机密钥，见 sshkey.py）
+
+
+def _key_path():
+    """车机 root 登录用的 id_tesla（本机生成，不在仓库里）。"""
+    return sshkey.ensure() and sshkey.path("id_tesla")
+
+
 SSH_PORT = "2200"
 TARGET = "root@127.0.0.1"
 
@@ -165,7 +172,7 @@ _PATH_PREFIX = "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH; 
 
 
 def ssh(cmd, timeout=90):
-    args = [_ssh_exe(), "-i", SSH_KEY, "-p", SSH_PORT,
+    args = [_ssh_exe(), "-i", _key_path(), "-p", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
             TARGET, _PATH_PREFIX + cmd]
@@ -2249,7 +2256,7 @@ def pull_bin():
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通"}
     dst = os.path.join(tempfile.gettempdir(), "QtCarServer")
-    args = [_scp_exe(), "-i", SSH_KEY, "-P", SSH_PORT,
+    args = [_scp_exe(), "-i", _key_path(), "-P", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
             "%s:%s" % (TARGET, BINPATH), dst]
