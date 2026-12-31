@@ -149,6 +149,26 @@ def note_state(key, on=True):
         pass
 
 
+
+def _service_health_command(service, initial_wait=8, sample_wait=5):
+    """Wait for startup, then require the same runit PID across two samples."""
+    return (
+        "sleep %d; S1=$(sv status %s 2>/dev/null); "
+        "P1=$(printf '%%s\n' \"$S1\" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\\1/p'); "
+        "sleep %d; S2=$(sv status %s 2>/dev/null); "
+        "P2=$(printf '%%s\n' \"$S2\" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\\1/p'); "
+        "printf '%%s\n%%s\n' \"$S1\" \"$S2\"; "
+        "[ -n \"$P1\" ] && [ \"$P1\" = \"$P2\" ] && echo SERVICE_STABLE "
+        "|| { echo SERVICE_UNSTABLE; exit 41; }"
+    ) % (initial_wait, service, sample_wait, service)
+
+
+def _service_is_running(output):
+    """Require runit's explicit run state and stable PID; command success alone is not health."""
+    lines = [line.strip().lower() for line in (output or "").splitlines()]
+    return "service_stable" in lines and sum(1 for line in lines if line.startswith("run:")) >= 2
+
+
 def _state_flag(key):
     """读 trs_state 里某个模块是否已启用（读不到按 False）。"""
     try:
@@ -881,10 +901,13 @@ def apply_gui(do_restart=True):
 
     # 5) 重启 qtcar（GUI），已映射旧库的进程要重启才生效
     if do_restart:
-        ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; "
-                          "sleep 8; sv status %s 2>/dev/null | head -1"
-                          % (GUI_SVC, GUI_SVC, GUI_SVC), timeout=90)
-        steps.append({"step": "重启 qtcar（GUI）", "ok": ok, "detail": (o or e).strip()})
+        ok, o, e = ssh_ok(("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; " % (GUI_SVC, GUI_SVC)) +
+                          _service_health_command(GUI_SVC), timeout=90)
+        healthy = ok and _service_is_running(o)
+        steps.append({"step": "重启 qtcar（GUI）", "ok": healthy,
+                      "detail": (o or e).strip() or "服务未报告 run 状态"})
+        if not healthy:
+            return steps, checks, False
 
     # 6) 记录偏移 + 原/新字节（回滚时用）
     m = json.dumps({"has_off": toffs[0], "has_old": told[0], "has_new": tnew[0],
@@ -940,7 +963,7 @@ def revert_gui(stop_svc=True):
                               "sv status %s 2>/dev/null | head -1"
                               % (GUI_SVC, GUI_SVC, GUI_SVC), timeout=90)
             steps.append({"step": "重启 qtcar（GUI）", "ok": ok, "detail": (o or e).strip()})
-            return steps
+        return steps
         steps.append({"step": "还原 GUI 侧补丁", "ok": True, "detail": "无 GUI 守卫记录，跳过"})
         return steps
     cur = _gui_bytes_any(ents)
@@ -1037,10 +1060,13 @@ def apply_live(do_restart=True, defer_restart=False):
 
     # 4) 拉起服务
     if do_restart:
-        ok, o, e = ssh_ok("sv up %s 2>/dev/null; sv restart %s 2>/dev/null; sleep 3; "
-                          "sv status %s 2>/dev/null | head -1"
-                          % (HERMES_SVC, HERMES_SVC, HERMES_SVC), timeout=60)
-        steps.append({"step": "启动 hermes-livestream", "ok": ok, "detail": (o or e).strip()})
+        ok, o, e = ssh_ok(("sv up %s 2>/dev/null; sv restart %s 2>/dev/null; " % (HERMES_SVC, HERMES_SVC)) +
+                          _service_health_command(HERMES_SVC, initial_wait=3), timeout=60)
+        healthy = ok and _service_is_running(o)
+        steps.append({"step": "启动 hermes-livestream", "ok": healthy,
+                      "detail": (o or e).strip() or "服务未报告 run 状态"})
+        if not healthy:
+            return steps, False
 
     # 5) 打开摄像头的 DataValue（Debug 服务可能刚起，带重试）
     # defer_restart（restore 统一重启）时服务尚未重启，这个值延后到统一重启后再写。
@@ -1465,9 +1491,15 @@ def apply_noflash(do_restart=True, defer_restart=False):
 
     # 8) 重启服务（已映射旧映像的进程不重启不生效）
     if do_restart:
-        ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 8; "
-                          "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC), timeout=90)
-        steps.append({"step": "重启 QtCarServer", "ok": ok, "detail": (o or e).strip()})
+        ok, o, e = ssh_ok(("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; " % (SVC, SVC)) +
+                          _service_health_command(SVC), timeout=90)
+        healthy = ok and _service_is_running(o)
+        steps.append({"step": "重启 QtCarServer", "ok": healthy,
+                      "detail": (o or e).strip() or "服务未报告 run 状态"})
+        if not healthy:
+            rollback = revert_noflash()
+            return _done({"ok": False, "msg": "QtCarServer 不闪灯补丁后未稳定运行，已回滚不闪灯补丁",
+                          "steps": steps, "rollback": rollback})
     elif not deferred:
         _resume()   # 独立 CLI --no-restart：不把刚停掉的服务留在停止态
     bad = [s for s in steps if not s["ok"]]
@@ -2026,6 +2058,30 @@ def apply(patches=None, do_restart=True, defer_restart=False):
         return _done({"ok": False, "msg": "SSH 隧道未连通"})
     steps = []
 
+    if patches is None:
+        # Camera DV updates can invoke CarConfigChangeProcessRestarter. Require the
+        # tested summon no-restart patch first; noelon also conflicts with live camera.
+        try:
+            import car_patch
+            guard = car_patch.status(["summon", "noelon"])
+        except Exception as exc:
+            return _done({"ok": False, "msg": "A 区预检失败，未写入：无法读取 summon/noelon 状态：%s" % exc,
+                          "steps": steps})
+        if not guard.get("ok"):
+            return _done({"ok": False, "msg": "A 区预检失败，未写入：无法确认配置重启保护/noelon 状态",
+                          "steps": steps})
+        summon = guard.get("groups", {}).get("summon", {})
+        noelon = guard.get("groups", {}).get("noelon", {})
+        if summon.get("state") != "on" or not summon.get("mounted"):
+            return _done({"ok": False, "msg": "A 区未启用：请先启用并确认 summon 组的‘配置变化不自动重启’补丁已挂载",
+                          "steps": [{"step": "summon 重启保护预检", "ok": False,
+                                     "detail": "state=%s mounted=%s" % (summon.get("state"), summon.get("mounted"))}]})
+        if noelon.get("state") == "on":
+            return _done({"ok": False, "msg": "A 区未启用：noelon 与实时摄像头服务冲突，请先回滚 noelon",
+                          "steps": [{"step": "noelon 冲突预检", "ok": False, "detail": "noelon=on"}]})
+        steps.append({"step": "配置重启保护/noelon 预检", "ok": True,
+                      "detail": "summon 已挂载；noelon 未启用"})
+
     # 0a) 清旧 /var/car-menu 与来自旧路径的挂载（升级未重启时避免挂载错位 / /var 继续满）
     lg = legacy_cleanup()
     if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
@@ -2116,17 +2172,26 @@ def apply(patches=None, do_restart=True, defer_restart=False):
 
     # 6) 起服务
     if do_restart:
-        ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; "
-                          "sleep 8; sv status %s 2>/dev/null | head -1"
-                          % (SVC, SVC, SVC), timeout=60)
-        steps.append({"step": "重启 QtCarServer", "ok": ok, "detail": (o or e).strip()})
+        ok, o, e = ssh_ok(("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; " % (SVC, SVC)) +
+                          _service_health_command(SVC), timeout=60)
+        healthy = ok and _service_is_running(o)
+        steps.append({"step": "重启 QtCarServer", "ok": healthy,
+                      "detail": (o or e).strip() or "服务未报告 run 状态"})
+        if not healthy:
+            rollback = revert()
+            return _done({"ok": False, "msg": "QtCarServer 补丁后未稳定运行，已执行 A 区回滚",
+                          "steps": steps, "rollback": rollback})
     elif not deferred:
         # 独立 CLI --no-restart：第 2 步停掉的服务要拉回来，不能留在停止态
-        ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; "
-                          "sleep 3; sv status %s 2>/dev/null | head -1"
-                          % (SVC, SVC, SVC), timeout=60)
-        steps.append({"step": "启动 QtCarServer（--no-restart 不留在停止态）", "ok": ok,
-                      "detail": (o or e).strip()})
+        ok, o, e = ssh_ok(("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; " % (SVC, SVC)) +
+                          _service_health_command(SVC, initial_wait=3), timeout=60)
+        healthy = ok and _service_is_running(o)
+        steps.append({"step": "启动 QtCarServer（--no-restart 不留在停止态）", "ok": healthy,
+                      "detail": (o or e).strip() or "服务未报告 run 状态"})
+        if not healthy:
+            rollback = revert()
+            return _done({"ok": False, "msg": "QtCarServer 补丁后未稳定运行，已执行 A 区回滚",
+                          "steps": steps, "rollback": rollback})
 
     # 6b) GUI 守卫：GUI 里第三份 mobileDashcamViewerEnabled 也打恒 true，
     #     否则 remoteFeaturesChanged 会把标志文件 clearSentinel 删掉（标志文件变灰）
@@ -2135,10 +2200,11 @@ def apply(patches=None, do_restart=True, defer_restart=False):
     steps.extend(gsteps)
     checks.extend(gchecks)
     if not gok:
+        rollback = revert()
         return _done({"ok": False,
-                      "msg": "GUI 守卫失败（QtCarServer 部分已打上）：%s"
+                      "msg": "GUI 守卫/服务健康检查失败，已执行 A 区回滚：%s"
                              % ", ".join(s["step"] for s in gsteps if not s["ok"]),
-                      "steps": steps, "checks": checks})
+                      "steps": steps, "checks": checks, "rollback": rollback})
 
     # 7) 标志文件必须在服务起来之后建，否则被重启清掉
     ok, o, e = ssh_ok(
@@ -2161,10 +2227,11 @@ def apply(patches=None, do_restart=True, defer_restart=False):
     touched.add(HERMES_SVC)
     steps.extend(lsteps)
     if not lok:
+        rollback = revert()
         return _done({"ok": False,
-                      "msg": "实时画面部分失败（哨兵回放已打上）：%s"
+                      "msg": "实时画面部分失败，已执行 A 区回滚：%s"
                              % ", ".join(s["step"] for s in lsteps if not s["ok"]),
-                      "steps": steps, "checks": checks})
+                      "steps": steps, "checks": checks, "rollback": rollback})
 
     bad = [s for s in steps if not s["ok"]]
     if not bad:
@@ -2198,8 +2265,8 @@ def revert():
         ("删除补丁文件", "rm -f %s %s; echo removed" % (PATCHED, NOFLASH_OFF)),
         ("删除标志文件", "rm -f %s %s; echo removed" % (FLAG, FLAG_PHOTO)),
         ("恢复 xpin", None),  # 用 xpin_on()：无模块时跳过
-        ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
-                   "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
+        ("重启用原版", ("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; " % (SVC, SVC)) +
+                   _service_health_command(SVC)),
         ("还原配置开关", "/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled false; "
                     "/usr/local/bin/sdv GUI_CamViewerServiceEnabled false; echo done"),  # 还原走 best-effort，不因缺失失败
     ]

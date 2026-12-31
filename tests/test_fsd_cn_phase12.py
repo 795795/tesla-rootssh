@@ -68,10 +68,14 @@ class _FakeLibDevice:
             path, off = m.group(2), int(m.group(3))
             var = next(v for v, f in car_patch.FILES.items() if f["copy"] == path)
             self.overlay[(var, off)] = data.hex()
+        if "AUTOSHIFT_ENABLED" in cmd:
+            return True, "AUTOSHIFT_ENABLED\n", ""
+        if "NO_AUTOSHIFT_BACKUP" in cmd:
+            return False, "NO_AUTOSHIFT_BACKUP\n", ""
         if "echo cleaned" in cmd:
             return True, "cleaned\n", ""
         if "sv restart" in cmd or "sv status" in cmd or cmd.startswith("sv stop"):
-            return True, "run: ok\n", ""
+            return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
         if "mount --bind" in cmd:
             return True, "mounted\n", ""
         return True, "ok\n", ""
@@ -315,13 +319,13 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
             if "awk -v t=" in cmd and "{print 1}" in cmd:
                 return True, ("1\n" if mcu_mod.BINPATH in cmd else ""), ""
             if "sv status " in cmd:
-                return True, "run: qtcar-carserver: (pid 1) 2s\n", ""
+                return True, "run: qtcar-carserver: (pid 1) 10s\nrun: qtcar-carserver: (pid 1) 15s\nSERVICE_STABLE\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
             if "mkdir -p /home/tesla/car-menu" in cmd:
                 return True, "exists\n", ""
             if "sv start " in cmd or "sv restart " in cmd:
-                return True, "run: ok\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             return True, "ok\n", ""
 
         pr = {"ok": False, "written": [],
@@ -362,13 +366,13 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
             if "awk -v t=" in cmd and "{print 1}" in cmd:
                 return True, ("1\n" if mcu_mod.BINPATH in cmd else ""), ""
             if "sv status " in cmd:
-                return True, "run: qtcar-carserver: (pid 1) 2s\n", ""
+                return True, "run: qtcar-carserver: (pid 1) 10s\nrun: qtcar-carserver: (pid 1) 15s\nSERVICE_STABLE\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
             if "mkdir -p /home/tesla/car-menu" in cmd:
                 return True, "exists\n", ""
             if "sv start " in cmd or "sv restart " in cmd:
-                return True, "run: ok\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             if "mount --bind" in cmd:
                 return True, "mounted\n", ""
             return True, "ok\n", ""
@@ -989,6 +993,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                     mock.patch.object(car_patch, "_probe", return_value=(bad, "")), \
                     mock.patch.object(car_patch, "_ensure_layout", return_value=(0, ["x"])) as me, \
                     mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
+                    mock.patch.object(car_patch, "status", return_value={"ok": True, "groups": {"summon": {"state": "on", "mounted": True}}}), \
                     mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])):
                 res = car_patch.apply_lib(gid)
             self.assertTrue(me.called, gid)
@@ -1019,6 +1024,8 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
     def _lib_ctx(self, dev):
         return self._revert_ctx(dev) + [
             mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])),
+            mock.patch.object(car_patch, "status", return_value={"ok": True,
+                "groups": {"summon": {"state": "on", "mounted": True}}}),
         ]
 
     def _with_ctx(self, ctxs, fn):
@@ -1202,6 +1209,42 @@ class TestRestoreSkipped(unittest.TestCase):
         self.assertTrue(any("重复项 ×2" in w for w in res["warnings"]))
         summon_step = [s for s in res["steps"] if "禁用后台服务" in s["step"] or "召唤" in s["step"]]
         self.assertTrue(summon_step and summon_step[0]["ok"])
+
+
+class TestDriveModesAutoshiftDV(unittest.TestCase):
+    def test_apply_and_restore_are_verified_and_preserve_original(self):
+        import car_patch
+        commands = []
+        def fake(cmd, timeout=90):
+            commands.append(cmd)
+            if "AUTOSHIFT_ENABLED" in cmd:
+                return True, "AUTOSHIFT_ENABLED\n", ""
+            if "AUTOSHIFT_RESTORED" in cmd:
+                return True, "AUTOSHIFT_RESTORED\n", ""
+            return False, "unexpected", ""
+        with mock.patch.object(car_patch, "ssh_ok", side_effect=fake):
+            self.assertTrue(car_patch._autoshift_apply()[0])
+            self.assertTrue(car_patch._autoshift_restore()[0])
+        self.assertTrue(any("FEATURE_autoshiftDREnabled" in c and "DV_READBACK_FAILED" in c for c in commands))
+        self.assertTrue(any("drivemodes-autoshift.original" in c for c in commands))
+
+    def test_apply_fails_when_feature_value_does_not_read_back(self):
+        import car_patch
+        with mock.patch.object(car_patch, "ssh_ok", return_value=(True, "DV_READBACK_FAILED:false", "")):
+            ok, detail = car_patch._autoshift_apply()
+        self.assertFalse(ok)
+        self.assertIn("DV_READBACK_FAILED", detail)
+
+    def test_drivemodes_requires_summon_guard_before_any_write(self):
+        with mock.patch.object(car_patch, "status", return_value={"ok": True,
+                "groups": {"summon": {"state": "off", "mounted": False}}}), \
+                mock.patch.object(car_patch.mcu_mod, "xpin_off") as xpin, \
+                mock.patch.object(car_patch, "ssh_ok") as remote:
+            result = car_patch.apply_lib("drivemodes")
+        self.assertFalse(result["ok"])
+        self.assertIn("summon", result["msg"])
+        xpin.assert_not_called()
+        remote.assert_not_called()
 
 
 if __name__ == "__main__":
