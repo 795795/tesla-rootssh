@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import os
+from pathlib import Path
 import re
 import sys
 import unittest
@@ -41,7 +42,7 @@ class TestB1B2WebcamFull(unittest.TestCase):
                 # _is_mounted -> BINPATH is mounted to trigger sv stop
                 return True, ("1\n" if mcu_mod.BINPATH in cmd else ""), ""
             if "sv status " in cmd and "sv start" not in cmd and "sv restart" not in cmd:
-                return True, "run: qtcar-carserver: (pid 123) 10s\n", ""
+                return True, "run: qtcar-carserver: (pid 123) 10s\nrun: qtcar-carserver: (pid 123) 15s\nSERVICE_STABLE\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
             if "mkdir -p /home/tesla/car-menu" in cmd:
@@ -51,7 +52,7 @@ class TestB1B2WebcamFull(unittest.TestCase):
             if "mount --bind" in cmd:
                 return True, "mounted\n", ""
             if "sv start " in cmd or "sv restart " in cmd:
-                return True, "run: svc: (pid 200) 2s\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             if "remote_photobooth_enabled" in cmd:
                 return True, "created\n", ""
             if "/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true" in cmd:
@@ -165,7 +166,9 @@ class TestB3RevertMounts(unittest.TestCase):
         fake_d = {"bt": {f"{gid}_{i}": p["new"] for i, p in enumerate(car_patch.BY_ID[gid]["patches"])}}
         with mock.patch.object(car_patch, "_probe", side_effect=[
                 (fake_d, ""), ({"bt": {}}, ""), ({"bt": {}}, "")]), \
-                mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
+                mock.patch.object(car_patch, "ssh_ok", side_effect=lambda c, timeout=90: (
+                    True, "run: svc: (pid 9) 10s\nrun: svc: (pid 9) 15s\nSERVICE_STABLE\n"
+                    if "S1=$(sv status" in c else "ok", "")), \
                 mock.patch.object(car_patch, "_enabled_groups_state", return_value=set()), \
                 mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
                 mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=True), \
@@ -388,6 +391,8 @@ class TestAgyReviewFixes(unittest.TestCase):
                 return True, "mounted\n", ""
             if "FEATURE_CamViewerServiceEnabled" in cmd:
                 return True, "sdv_ok\n", ""
+            if "sv status qtcar-carserver" in cmd:
+                return True, "run: qtcar-carserver: (pid 123) 10s\nrun: qtcar-carserver: (pid 123) 15s\nSERVICE_STABLE\n", ""
             if "created" in cmd:
                 return True, "created\n", ""
             return True, "ok\n", ""
@@ -601,7 +606,7 @@ class TestSync5e2e086(unittest.TestCase):
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
             if "sv restart " in cmd:
-                return True, "run: ok\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             if "echo cleaned" in cmd:
                 return True, "cleaned\n", ""
             return True, "ok\n", ""
@@ -787,6 +792,96 @@ class TestEapAmd30012Path(unittest.TestCase):
             eap_mod._amd30012_restore()
         self.assertNotIn("/var/car-menu", cmds2[0])
         self.assertIn(eap_mod.AMD30012_COPY, cmds2[0])
+
+
+class TestEapFailClosedHardening(unittest.TestCase):
+    def test_amd_prepare_requires_verified_copy_mount_and_target_hash(self):
+        import eap_mod
+        cmds = []
+        def fake(cmd, timeout=60):
+            cmds.append(cmd)
+            return True, "MOUNT_VERIFY_FAILED", ""
+        with mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            ok, detail = eap_mod._amd30012_prepare()
+        self.assertFalse(ok)
+        self.assertIn("MOUNT_VERIFY_FAILED", detail)
+        self.assertIn("PATCH_COPY_BAD", cmds[0])
+        self.assertIn("TARGET_HASH_BAD", cmds[0])
+        self.assertIn("mount --bind", cmds[0])
+
+    def test_vapi_rejection_stops_after_first_write(self):
+        import eap_mod
+        script = eap_mod._keepalive_rendered()
+        self.assertIn('if [ "$n" -ge 1 ]; then', script)
+        self.assertIn("不再自动重写", script)
+
+    def test_mac_windows_eap_scripts_stay_identical(self):
+        mac = Path(ROOT, "mac", "eap_mod.py").read_bytes()
+        win = Path(ROOT, "win", "scripts", "eap_mod.py").read_bytes()
+        self.assertEqual(mac, win)
+
+
+class TestCameraAndServiceRecovery(unittest.TestCase):
+    def test_service_health_requires_same_pid_across_samples(self):
+        self.assertTrue(mcu_mod._service_is_running(
+            "run: q: (pid 7) 10s\nrun: q: (pid 7) 15s\nSERVICE_STABLE\n"))
+        self.assertFalse(mcu_mod._service_is_running(
+            "run: q: (pid 7) 10s\nrun: q: (pid 8) 1s\nSERVICE_UNSTABLE\n"))
+        cmd = mcu_mod._service_health_command("qtcar-carserver")
+        self.assertIn("P1=", cmd)
+        self.assertIn("P2=", cmd)
+        self.assertIn("SERVICE_UNSTABLE", cmd)
+
+    def test_camera_patch_unstable_qtcar_triggers_rollback(self):
+        commands = []
+        def fake_ssh(cmd, timeout=90):
+            commands.append(cmd)
+            if "mount --bind" in cmd:
+                return True, "mounted\n", ""
+            if "S1=$(sv status" in cmd:
+                return False, "down: qtcar-carserver\nSERVICE_UNSTABLE\n", "unstable"
+            if cmd.startswith("dd if="):
+                return True, "b001c39090\n", ""
+            return True, "ok\n", ""
+        patches = [{"id": 1, "offset": 0, "new": "b001c39090"}]
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "legacy_cleanup", return_value={"ok": True}), \
+                mock.patch.object(mcu_mod, "xpin_off", return_value=(True, "ok", False)), \
+                mock.patch.object(mcu_mod, "_is_mounted", return_value=False), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch.object(mcu_mod, "revert", return_value={"ok": True}) as rollback:
+            result = mcu_mod.apply(patches=patches)
+        self.assertFalse(result["ok"])
+        self.assertIn("未稳定运行", result["msg"])
+        rollback.assert_called_once()
+        self.assertIn("SERVICE_UNSTABLE", commands[-1])
+
+
+class TestRestartGuardPreconditions(unittest.TestCase):
+    def test_camera_apply_aborts_before_remote_writes_without_summon_guard(self):
+        import car_patch
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(car_patch, "status", return_value={"ok": True, "groups": {
+                    "summon": {"state": "off", "mounted": False},
+                    "noelon": {"state": "off"}}}), \
+                mock.patch.object(mcu_mod, "ssh_ok") as remote:
+            result = mcu_mod.apply()
+        self.assertFalse(result["ok"])
+        self.assertIn("先启用", result["msg"])
+        remote.assert_not_called()
+
+    def test_eap_apply_aborts_before_data_values_without_summon_guard(self):
+        import car_patch
+        import eap_mod
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
+                mock.patch.object(car_patch, "status", return_value={"ok": True, "groups": {
+                    "summon": {"state": "off", "mounted": False}}}), \
+                mock.patch.object(eap_mod, "ssh_ok") as remote:
+            result = eap_mod.apply()
+        self.assertFalse(result["ok"])
+        self.assertIn("必须先确认 summon", result["msg"])
+        remote.assert_not_called()
 
 
 if __name__ == "__main__":

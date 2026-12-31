@@ -1859,7 +1859,7 @@ struct MCUView: View {
                 let eflags = (backend.eapStatus["flags"] as? [String: Any]) ?? [:]
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("原理：不碰证书/.so，只把 VAPI_autopilot 写 Enhanced 并保持一组 EAP FEATURE_* 开关；"
+                        Text("原理：非 AMD 300.12 需先启用 summon「配置变化不自动重启」并确认挂载；"
                              + "常驻 keepalive 每 5 秒核对写回，开机自启挂在 /home/tesla/fixip.sh 末尾。"
                              + "刻意不碰 FSD 专属开关（实测会 DAS_autopilotState=Unavailable）。")
                             .font(.caption).foregroundStyle(.secondary)

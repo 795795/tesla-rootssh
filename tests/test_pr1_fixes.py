@@ -478,7 +478,7 @@ class TestWebcamFullAndApplyDeferred(unittest.TestCase):
             if "sdv FEATURE_CamViewerServiceEnabled true" in cmd:
                 return True, "sdv_ok\n", ""
             if "sv start " in cmd or "sv restart " in cmd:
-                return True, "run: svc: (pid 200) 2s\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             return True, "ok\n", ""
         return fake_ssh_ok
 
@@ -554,7 +554,7 @@ class TestWebcamFullAndApplyDeferred(unittest.TestCase):
             if "sdv FEATURE_CamViewerServiceEnabled" in cmd:
                 return True, "sdv_ok\n", ""
             if "sv status" in cmd or "sv stop" in cmd:
-                return True, "run: ok\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             if "mount --bind" in cmd:
                 return True, "mounted\n", ""
             return True, "ok\n", ""
@@ -623,7 +623,7 @@ class TestWebcamFullAndApplyDeferred(unittest.TestCase):
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
             if "sv status" in cmd and ("sv start" in cmd or "sv restart" in cmd):
-                return True, "run: ok\n", ""
+                return True, "run: svc: (pid 200) 10s\nrun: svc: (pid 200) 15s\nSERVICE_STABLE\n", ""
             return True, "ok\n", ""
         return fake_ssh_ok
 
