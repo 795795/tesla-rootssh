@@ -119,6 +119,14 @@ internal static class PageHome
         var bLvm = Ui.Primary("制作 300.12 LVM 触发盘（整盘写）", 240); bLvm.Location = new Point(24, y); Add(bLvm);
         var bLvmChk = Ui.Btn("LVM 盘检查", 110); bLvmChk.Location = new Point(274, y); Add(bLvmChk);
         var lvmInfo = Ui.Sub1("镜像里的 REV_HOSTS 用上面选中的网卡 IP（换 Wi-Fi 要重做）"); lvmInfo.Location = new Point(394, y + 7); Add(lvmInfo);
+        y += 40;
+        // 芯片：AMD(Ryzen) 与 Atom(Intel MCU2) 的 lvm2 堆布局不同 → 元数据里 pe 调参不同
+        var lvmChipLbl = Ui.Sub1("车机芯片"); lvmChipLbl.Location = new Point(24, y + 7); Add(lvmChipLbl);
+        var lvmChip = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170, Location = new Point(84, y) }; Add(lvmChip);
+        lvmChip.Items.Add("AMD（Ryzen）");
+        lvmChip.Items.Add("Atom（Intel MCU2）");
+        lvmChip.SelectedIndex = 0;
+        var lvmChipHint = Ui.Sub1("选错芯片 = pvscan 读完元数据就退出（不执行加载器）"); lvmChipHint.Location = new Point(264, y + 7); Add(lvmChipHint);
         y += 44;
 
         // 组3 一键操作
@@ -205,7 +213,8 @@ internal static class PageHome
             // REV_HOSTS：选中的网卡 IP 排最前，其次其他私有 IP（与 make_fixip 的合并顺序一致）
             var ips = new List<string> { ip };
             foreach (var n in nics) if (!ips.Contains(n.ip)) ips.Add(n.ip);
-            var (rc, o) = Backend.RunPython("lvm_usb.py", $"--build --ips \"{string.Join(" ", ips)}\" --port 2222");
+            var chipArg = lvmChip.SelectedIndex == 1 ? "atom" : "amd";
+            var (rc, o) = Backend.RunPython("lvm_usb.py", $"--build --ips \"{string.Join(" ", ips)}\" --port 2222 --chip {chipArg}");
             if (rc != 0 || !o.Contains("\"ok\": true"))
             {
                 Log("❌ 生成 LVM 镜像失败：" + o.Trim());

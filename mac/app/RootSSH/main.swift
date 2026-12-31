@@ -86,6 +86,8 @@ final class Backend: ObservableObject {
     // 300.12 LVM 触发链（整盘 128 MiB，会清空 U 盘）
     @Published var lvmMsg = ""
     @Published var lvmBusy = false
+    /// 车机芯片：amd（Ryzen，默认）/ atom（Intel MCU2）——两者 LVM 元数据 pe 调参不同
+    @Published var lvmChip = "amd"
 
     // 配置页
     @Published var cfg: CfgDump?
@@ -321,7 +323,8 @@ extension Backend {
         // 选中的网卡 IP 排最前（revwatch 先试它），其余 IP 依次兜底
         var ipArgs = [ip]
         for n in nics where !n.ip.isEmpty && !ipArgs.contains(n.ip) { ipArgs.append(n.ip) }
-        let (brc, bo) = await pyScript("lvm_usb.py", ["--build", "--ips", ipArgs.joined(separator: " ")])
+        let (brc, bo) = await pyScript("lvm_usb.py", ["--build", "--ips", ipArgs.joined(separator: " "),
+                                                     "--chip", lvmChip])
         guard brc == 0, let bd = bo.data(using: .utf8),
               let bj = try? JSONSerialization.jsonObject(with: bd) as? [String: Any],
               let img = bj["path"] as? String else {
@@ -951,6 +954,15 @@ struct HomeView: View {
                         Text("整盘写入 128 MiB 镜像，会清空该 U 盘的原有文件（专用 U 盘，≥ 128 MiB）。"
                              + "镜像里的 REV_HOSTS 用当前选中的网卡 IP（换 Wi-Fi 要重做）。")
                             .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("车机芯片").font(.caption).foregroundStyle(.secondary)
+                            Picker("", selection: $backend.lvmChip) {
+                                Text("AMD（Ryzen）").tag("amd")
+                                Text("Atom（Intel MCU2）").tag("atom")
+                            }.labelsHidden().frame(width: 170)
+                            Text("选错芯片 = pvscan 读完元数据就退出（不执行加载器）")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         HStack(spacing: 10) {
                             Button {
                                 Task { await backend.createLVMUSB() }
