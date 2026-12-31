@@ -189,6 +189,33 @@ final class Backend: ObservableObject {
         return out
     }
 
+    /// lvm_usb.py --inspect 的 JSON → 一行可读的判读。
+    /// 最关键的是 ran：LBA 131329 首字节 'L' = 越界写命中过（加载器跑过）。
+    nonisolated static func lvmFriendly(_ o: String) -> String {
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return String(o.suffix(300))
+        }
+        let chip = (j["chip"] as? String) ?? ""
+        let hosts = (j["hosts"] as? String) ?? ""
+        var out = "设备 \((j["model"] as? String) ?? "?")  \(j["size_gb"] ?? "?") GB"
+        if j["is_lvm_boot"] as? Bool == true {
+            out += "\n✅ LVM 触发盘，芯片 \(chip.isEmpty ? "?" : chip)"
+        } else {
+            out += "\n❌ 不是 300.12 的 LVM 触发盘（blob 的 sha256 不匹配任何芯片）"
+        }
+        if j["has_agent"] as? Bool == true { out += "；131072 有 root 代理" }
+        if hosts.isEmpty { out += "；REV_HOSTS 为空" } else { out += "；REV_HOSTS=\(hosts)" }
+        if j["ran"] as? Bool == true {
+            out += "\n✅ 车机跑过这个盘（LBA 131329 = 0x4C）——越界写命中了 cmd->filter"
+        } else if let m = j["marker_byte"] as? Int {
+            out += String(format: "\n⚠️ 车机没跑过这个盘（LBA 131329 = 0x%02X，不是 0x4C）"
+                          + "——芯片/pe 不匹配，或 udev 没起 pvscan；看 esp32/README.md 的分段判读", m)
+        }
+        return out
+    }
+
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
         let a = args.map(Backend.q).joined(separator: " ")
         let cmd = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) \(Backend.q(name)) \(a)"
@@ -350,7 +377,7 @@ extension Backend {
     func inspectLVM() async {
         guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘"; return }
         let (_, o) = await pyScript("lvm_usb.py", ["--inspect", selectedDisk])
-        lvmMsg = "LVM 盘检查：\n" + o
+        lvmMsg = "LVM 盘检查：\n" + Backend.lvmFriendly(o)
     }
 
     // MARK: Root SSH

@@ -110,5 +110,50 @@ class TestLvmChip(unittest.TestCase):
                 self.assertEqual(a.read(), b.read(), "mismatch in " + rel)
 
 
+class TestEsp32Gadget(unittest.TestCase):
+    """ESP32-S3 gadget：两份 blob 头由 lvm_usb.py 生成，sketch 按 G_CHIP_ATOM 选一份。"""
+
+    GADGET_DIR = os.path.join(ROOT, "esp32", "lvm_gadget")
+
+    @staticmethod
+    def _parse_header(text):
+        body = text.split("{", 1)[1].rsplit("}", 1)[0]
+        return bytes(int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]{2}", body))
+
+    def test_headers_match_generated_blobs(self):
+        a = self._parse_header(L.esp32_header("amd"))
+        t = self._parse_header(L.esp32_header("atom"))
+        self.assertEqual(a, L.blob_for_chip("amd"))
+        self.assertEqual(t, L.blob_for_chip("atom"))
+        self.assertEqual(len(a), L.BLOB_BYTES)
+        self.assertEqual(len(t), L.BLOB_BYTES)
+        self.assertIn("USB_BLOB_AMD_LEN 10752u", L.esp32_header("amd"))
+        self.assertIn("USB_BLOB_ATOM_LEN 10752u", L.esp32_header("atom"))
+        self.assertIn(ATOM_SHA, L.esp32_header("atom"))
+
+    def test_checked_in_headers_up_to_date(self):
+        for chip in ("amd", "atom"):
+            path = os.path.join(self.GADGET_DIR, "usb_blob_%s.h" % chip)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), L.esp32_header(chip),
+                                 "usb_blob_%s.h 过期：cd mac && python3 lvm_usb.py "
+                                 "--emit-esp32-headers ../esp32/lvm_gadget" % chip)
+
+    def test_sketch_uses_chip_selector_and_ran_marker(self):
+        with open(os.path.join(self.GADGET_DIR, "lvm_gadget.ino"), encoding="utf-8") as f:
+            s = f.read()
+        self.assertIn("#define G_CHIP_ATOM 1", s)
+        self.assertIn('#include "usb_blob_amd.h"', s)
+        self.assertIn('#include "usb_blob_atom.h"', s)
+        self.assertNotIn("usb_blob_cmd", s)          # 社区版写死的 AMD blob 已换成两份
+        self.assertIn("RAN_LBA   = 131329", s)
+        self.assertIn("g_ran_mark == (uint8_t)'L'", s)
+        self.assertIn('\\"ran\\":%s', s)
+
+    def test_ran_marker_constants(self):
+        self.assertEqual(L.RAN_MARK_LBA * 512, 131329 * 512)
+        self.assertEqual(L.RAN_MARK, ord("L"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -53,9 +53,10 @@ public static class LvmDisk
             string ag = System.Text.Encoding.ASCII.GetString(agent, 0, 9);
             // 裸盘读写必须扇区对齐：整扇区读 512 字节再看首字节（读 1 字节会 ERROR_INVALID_PARAMETER）
             var msec = new byte[512];
-            string marker = UsbDisk.ReadAt(h, 131329L * 512, 512, msec, out _)
-                ? (msec[0] == 0x4C ? "（加载器已运行过：LBA 131329 标记=0x4C）" : $"（LBA 131329 标记=0x{msec[0]:X2}）")
-                : "";
+            bool gotMark = UsbDisk.ReadAt(h, 131329L * 512, 512, msec, out _);
+            string marker = !gotMark ? ""
+                : (msec[0] == 0x4C ? "（加载器已运行过：LBA 131329 标记=0x4C → 越界写命中过 cmd->filter）"
+                                   : $"（车机没跑过这个盘：LBA 131329 标记=0x{msec[0]:X2}，不是 0x4C → 芯片/pe 不匹配或 udev 没起 pvscan，见 esp32/README.md）");
             r.Ok = true;
             r.Msg = (isLvm ? "LBA0 是 LVM 加载器，" : "LBA0 不是 LVM 加载器，")
                   + (ag == "#!/bin/sh" ? "LBA 131072 有 root 代理。" : "LBA 131072 无代理。")
