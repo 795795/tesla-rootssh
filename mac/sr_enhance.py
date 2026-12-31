@@ -54,7 +54,7 @@ CODE_SIZE, STATE_SIZE = LSD.CODE_SIZE, LSD.STATE_SIZE
 LIB_NEW_SIZE = CODE + CODE_SIZE          # 2 627 856
 ZIP_NEW_SIZE = 162966704                 # 上游 README 的成品尺寸
 
-ORIG_LIB = "2b302656634bd2acfbfc0e7c4e16c07c253bddf3503e00a7b60e6acda98faa6d"
+ORIG_LIB = "101d587fafbb410ed6fbe924da815d72eff31f2a24378709fdb97d151fad4f0e"
 ORIG_ZIP = "c87b77f94d0cb5871e52e81ac01ff29b68f5fd1f41a77a7e33fe004ced9eabf0"
 # 上游 README 的成品哈希（对账用：zlib 版本不同会让 zip 字节略有差异，不硬性要求）
 NEW_LIB = "cd80f22434d5922971b8c1aad18a90baf776e4a26618845fba998fe38c0a624b"
@@ -176,7 +176,7 @@ def _mk_profile(**kw):
 
 
 PROFILE_ORIG = _mk_profile(
-    id="orig", name="2026.26.200.11", label="2026.26.200.11（非 fsd-cn）",
+    id="orig", name="2026.26.300.12", label="2026.26.300.12（AMD）",
     orig_lib=ORIG_LIB, orig_zip=ORIG_ZIP,
     ph=PH, code=CODE, state=STATE,
     code_size=CODE_SIZE, state_size=STATE_SIZE,

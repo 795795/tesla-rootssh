@@ -185,7 +185,8 @@ class TestPhase1Noelon(unittest.TestCase):
 class TestPhase1SymsAndReloc(unittest.TestCase):
     def test_groups_syms_and_moved_unique_sites(self):
         self.assertEqual([g["id"] for g in tesla_groups.GROUPS],
-                         ["vent", "theater", "drivemodes", "otahide", "summon", "fsd"])
+                         ["vent", "theater", "drivemodes", "drivemodes30012", "theater30012",
+                          "summon30012", "otahide", "summon", "fsd"])
         # 原 extras 仅剩的两处 fsd-cn 独有站点并入 vent / drivemodes，且不污染原版构建
         vent = car_patch._eff_patches("vent", "fsd-cn")
         cv = [p for p in vent if p["var"] == "CV"
@@ -620,16 +621,16 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             return {(p["var"], int(p["off"])): p
                     for p in car_patch._eff_patches(gid, "fsd-cn")}
 
-        # 智能召唤：SSE 两处 1000.0f + Utils quit 调用点
+        # 智能召唤：SSE 两处 10000.0f + Utils quit 调用点
         sm = emap("summon")
         self.assertEqual(
             (sm[("CG", 44353809)]["old"], sm[("CG", 44353809)]["new"]),
             ("0f57c06685c90f859b0100006683fa10f30f1143180f867afbffff",
-             "c7431800007a446683fa10909090909090909090900f867afbffff"))
+             "c7431800401c466683fa10909090909090909090900f867afbffff"))
         self.assertEqual(
             (sm[("CG", 44353840)]["old"], sm[("CG", 44353840)]["new"]),
             ("0f57c06685c90f856c0100006683fa16f30f11431c0f8662fbffff",
-             "c7431c00007a446683fa16909090909090909090900f8662fbffff"))
+             "c7431c00401c466683fa16909090909090909090900f8662fbffff"))
         self.assertEqual((sm[("CU", 4675737)]["old"], sm[("CU", 4675737)]["new"]),
                          ("e842eee3ff", "b801000000"))
         for k in (("CG", 44353809), ("CG", 44353840), ("CU", 4675737)):

@@ -341,6 +341,7 @@ class TestM2M3M6Fixes(unittest.TestCase):
         import tesla_groups
         by_id = {g["id"]: g for g in tesla_groups.GROUPS}
         self.assertEqual(list(by_id), ["vent", "theater", "drivemodes",
+                                       "drivemodes30012", "theater30012", "summon30012",
                                        "otahide", "summon", "fsd"])
         fsd = by_id["fsd"]["patches"]
         # B2：基础 off/old 保持原版构建，fsd-cn 的实测偏移放 per_build（带符号名供换构建重定位）
