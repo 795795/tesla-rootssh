@@ -383,6 +383,10 @@ EAP 的 `VAPI_autopilot=Enhanced` 在 AMD 300.12 上会触发 `CarConfigChangePr
 看车机「软件 → 版本号」：**2026.26.300.12 → ①页 2b 区「制作 300.12 LVM 触发盘（整盘写）」**（会清空该 U 盘；芯片选 AMD 或 Atom，代理默认 SSH 反连，想免网络验证就选扇区邮箱）；**2026.26.200.11 及以下 → 2 区 + 3 区「一键制作 U 盘并启动 SSH」**（只写末扇区，不清盘）。
 同一支 U 盘不能两用：整盘写 128 MiB 会把末扇区的 `REMOVE_CMD` 载荷冲掉，而反过来 200.11 盘上也没有能被 `blkid` 认成 `LVM2_member` 的 LBA0。不确定固件就先在 300.12 的 2b 区选「扇区邮箱」盘（不动 PC 服务、插车 10 秒拔回来看 `--inspect` / 「LVM 盘检查」输出区有没有 `uid=0(root)`）来确认。
 
+**Q：macOS 上 300.12 写盘报「读不到设备几何信息（/dev/disk4）（进程 euid=0）」？**
+这不是权限问题（euid=0 说明提权成功），而是几何信息那一步没读到容量——旧版 `DiskWriter.geometry()` 只走 `open(/dev/diskN)+DKIOC ioctl` 一条路，盘被占 / 盘号变了 / open 被拒就整句失败。v1.1.10 起依次试三条路并把 errno 带出来：① `open` 双节点（`/dev/rdiskN` 与 `/dev/diskN`）+ `DKIOCGETBLOCKSIZE/BLOCKCOUNT`；② **IOKit 直接读 IOMedia 的 `Size`/`BlockSize`（不 open 设备节点，TCC 拒了 open 也能拿到容量）**；③ `diskutil info -plist`（`TotalSize`/`DeviceBlockSize`）。三路全挂才报错，并给出「节点在不在 / 是不是整盘 / 是不是分区或合成 APFS 容器 / 要不要刷新 U 盘」的排查文本。
+另外 GUI 在提权前会复核 `selectedDisk` 节点是否还在（拔出或重新枚举后 `/dev/disk4` 可能已变成另一台设备），不在就自动刷新列表并提示重选。诊断命令：`Contents/MacOS/RootSSH --write-probe /dev/diskN`（输出 euid / CDHash / 两条 open 路径 errno / `geom_source`=`ioctl|iokit|diskutil` / `geom_err` / `geom_total` / `geom_bps`）。
+
 **Q：②页的配置读出来是空的？**
 隧道未连通时回落到内置 `catalog.tsv`（320 项，只有默认值没有当前值）。连通后走 `car_config.py --dump` 读车机真实值。
 

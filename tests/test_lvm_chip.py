@@ -258,11 +258,40 @@ class TestUiRouting(unittest.TestCase):
         self.assertIn("uid=0(root)", cs)
         self.assertIn("ROOT CONFIRMED", cs)
 
+    def test_mac_disk_writer_geometry_three_paths(self):
+        """「读不到设备几何信息（/dev/disk4）euid=0」：geometry 现在 ioctl 双节点 → IOKit → diskutil
+        三条路 + errno 诊断，且写前先复核设备节点还在不在。"""
+        sw = self._read("mac/app/RootSSH/DiskWriter.swift")
+        self.assertIn("import IOKit", sw)
+        self.assertIn("static func geometryDiag", sw)
+        self.assertIn("IOBSDNameMatching", sw)
+        self.assertIn("IORegistryEntryCreateCFProperty", sw)
+        self.assertIn('"Size" as CFString', sw)
+        self.assertIn('"BlockSize" as CFString', sw)
+        self.assertIn("static func diskutilGeometry", sw)
+        self.assertIn("static func geometryWithUnmount", sw)
+        self.assertIn("static func geometryHint", sw)
+        self.assertIn("geometryErrText", sw)
+        self.assertIn("source: \"ioctl\"", sw)
+        self.assertIn("source: \"iokit\"", sw)
+        self.assertIn("source: \"diskutil\"", sw)
+        # 原来的裸一句报错不能再出现（必须带诊断）
+        self.assertNotIn('msg = "读不到设备几何信息（\(dev)）"; return done()', sw)
+        msw = self._read("mac/app/RootSSH/main.swift")
+        self.assertIn("--write-probe", msw)
+        self.assertIn("geom_source", msw)
+        self.assertIn("geom_err", msw)
+        self.assertIn("geom_total", msw)
+        # 提权前复核 selectedDisk 节点还在（盘号重新枚举）
+        self.assertIn("FileManager.default.fileExists(atPath: selectedDisk)", msw)
+
     def test_readme_routes_and_atom_verified(self):
         md = self._read("README.md")
         self.assertIn("200.11 及以下 → REMOVE_CMD 盘；300.12 → LVM 触发盘", md)
         self.assertIn("f699e1e53feee2485cab3c51e29decd8df52e02e3d9abf17a56ded08a7ae0355", md)
         self.assertIn("0x6a040", md)
+        self.assertIn("读不到设备几何信息", md)
+        self.assertIn("iokit", md)
         self.assertIn("pe49 + 0x229", md)
         self.assertNotIn("F − 0x230` 顺着", md)
 
