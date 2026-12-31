@@ -116,6 +116,16 @@ class TestBuildProfiles(unittest.TestCase):
             SR.build_zip(b"not a zip")
         self.assertIn("fsd-cn", str(cm.exception))
 
+    def test_amd30012_lib_hash_shares_orig_profile(self):
+        # 300.12 的 libApVizGodot 原版哈希与 200.11 不同，但补丁表/产物一致 → 同一 profile 认两个哈希
+        self.assertIs(SR.detect_lib_profile(SR.AMD30012_ORIG_LIB), SR.PROFILE_ORIG)
+        self.assertIn(SR.AMD30012_ORIG_LIB, SR._lib_hash_of(SR.PROFILE_ORIG))
+        info = SR.detect_build_info(SR.AMD30012_ORIG_LIB, SR.ORIG_ZIP,
+                                    SR.LIB_NEW_SIZE - 9000, SR.ZIP_NEW_SIZE)
+        self.assertTrue(info["supported"])
+        self.assertEqual(info["profile"]["id"], "orig")
+        self.assertEqual((info["lib_state"], info["zip_state"]), ("orig", "orig"))
+
     def test_detect_build_info_stock_patched_unknown(self):
         # stock builds
         info = SR.detect_build_info(SR.ORIG_LIB, SR.ORIG_ZIP, SR.LIB_NEW_SIZE - 9000,

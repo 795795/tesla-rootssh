@@ -816,6 +816,26 @@ class TestEapFailClosedHardening(unittest.TestCase):
         self.assertIn('if [ "$n" -ge 1 ]; then', script)
         self.assertIn("不再自动重写", script)
 
+    def test_eap_apply_readback_includes_vapi_autopilotbase(self):
+        # EAP_FEATURES 含 VAPI_autopilotBase，apply 的回读 grep 清单也必须含它，否则 applied_ok 恒假
+        import eap_mod
+        seen = []
+
+        def fake(cmd, timeout=90):
+            seen.append(cmd)
+            if "base64 -d" in cmd:
+                return True, "ok\n", ""
+            if "sv stop" in cmd:
+                return True, "stopped\n", ""
+            return True, "run: x: (pid 1) 1s\nrun: x: (pid 1) 2s\nSERVICE_STABLE\n", ""
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake), \
+                mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(True, "AMD30012")), \
+                mock.patch.object(eap_mod, "_install_autostart_hook", return_value=(True, "")), \
+                mock.patch.object(eap_mod, "revert", return_value={"ok": True}):
+            eap_mod.apply(do_autostart=False)
+        self.assertTrue(any("VAPI_autopilotBase" in c for c in seen))
+
     def test_mac_windows_eap_scripts_stay_identical(self):
         mac = Path(ROOT, "mac", "eap_mod.py").read_bytes()
         win = Path(ROOT, "win", "scripts", "eap_mod.py").read_bytes()

@@ -54,7 +54,10 @@ CODE_SIZE, STATE_SIZE = LSD.CODE_SIZE, LSD.STATE_SIZE
 LIB_NEW_SIZE = CODE + CODE_SIZE          # 2 627 856
 ZIP_NEW_SIZE = 162966704                 # 上游 README 的成品尺寸
 
-ORIG_LIB = "101d587fafbb410ed6fbe924da815d72eff31f2a24378709fdb97d151fad4f0e"
+ORIG_LIB = "2b302656634bd2acfbfc0e7c4e16c07c253bddf3503e00a7b60e6acda98faa6d"
+# 2026.26.300.12（AMD）的 libApVizGodot 与 200.11 共用同一套偏移/代码页：
+# 同为 ORIG_ZIP，打补丁后字节一致。只有原版库哈希不同 → 同一个 profile 认两个哈希。
+AMD30012_ORIG_LIB = "101d587fafbb410ed6fbe924da815d72eff31f2a24378709fdb97d151fad4f0e"
 ORIG_ZIP = "c87b77f94d0cb5871e52e81ac01ff29b68f5fd1f41a77a7e33fe004ced9eabf0"
 # 上游 README 的成品哈希（对账用：zlib 版本不同会让 zip 字节略有差异，不硬性要求）
 NEW_LIB = "cd80f22434d5922971b8c1aad18a90baf776e4a26618845fba998fe38c0a624b"
@@ -176,8 +179,9 @@ def _mk_profile(**kw):
 
 
 PROFILE_ORIG = _mk_profile(
-    id="orig", name="2026.26.300.12", label="2026.26.300.12（AMD）",
-    orig_lib=ORIG_LIB, orig_zip=ORIG_ZIP,
+    id="orig", name="2026.26.200.11 / 2026.26.300.12",
+    label="2026.26.200.11 / 2026.26.300.12（非 fsd-cn）",
+    orig_lib=ORIG_LIB, alt_libs=[AMD30012_ORIG_LIB], orig_zip=ORIG_ZIP,
     ph=PH, code=CODE, state=STATE,
     code_size=CODE_SIZE, state_size=STATE_SIZE,
     lib_new_size=LIB_NEW_SIZE, zip_new_size=ZIP_NEW_SIZE,
@@ -209,11 +213,16 @@ def _profile(profile=None):
     return profile
 
 
+def _lib_hash_of(p):
+    """该 profile 认可的原版 lib 哈希（orig_lib + 共用同一套补丁的其它构建）。"""
+    return [p["orig_lib"]] + list(p.get("alt_libs") or [])
+
+
 def detect_lib_profile(stock):
     """按原版 lib 的 SHA-256 选构建；不认识返回 None。stock 可为 bytes 或哈希串。"""
     h = sha(stock) if isinstance(stock, (bytes, bytearray)) else str(stock)
     for p in PROFILES.values():
-        if h == p["orig_lib"]:
+        if h in _lib_hash_of(p):
             return p
     return None
 
@@ -231,7 +240,7 @@ def detect_build_info(lib_sha, zip_sha, lib_size, zip_size, probe_ok=None):
     probe_ok(profile) -> bool 用于核对打补丁后的关键字节，避免同尺寸误判。"""
     lib_p, lib_state = None, "unknown"
     for p in PROFILES.values():
-        if lib_sha and lib_sha == p["orig_lib"]:
+        if lib_sha and lib_sha in _lib_hash_of(p):
             lib_p, lib_state = p, "orig"
             break
     if lib_p is None and lib_size:
@@ -384,11 +393,12 @@ def build_lib(stock, side=2, profile=None):
             raise ValueError(
                 "原版库哈希不符或不支持的构建：本机 %s，目前支持 %s。"
                 "本工具不会盲改未知构建。"
-                % (sha(stock)[:16], "、".join(v["label"] + "（" + v["orig_lib"][:12] + "…）"
+                % (sha(stock)[:16], "、".join(v["label"] + "（" + "/".join(
+                    h[:12] + "…" for h in _lib_hash_of(v)) + "）"
                                               for v in PROFILES.values())))
     else:
         p = _profile(profile)
-        if sha(stock) != p["orig_lib"]:
+        if sha(stock) not in _lib_hash_of(p):
             raise ValueError("原版库哈希不符：本机 %s，%s 构建要求 %s…"
                              % (sha(stock)[:16], p["label"], p["orig_lib"][:16]))
     log = ["构建：%s" % p["label"]]
@@ -953,7 +963,8 @@ def apply(do_restart=True, side=2):
         return fail("清完挂载后文件哈希不属于任何已支持构建（lib %s / zip %s；支持 %s）。"
                             "本工具不会盲改未知构建。"
                             % (hl[:16], hz[:16],
-                               "、".join(v["label"] + " lib " + v["orig_lib"][:12] + "… zip "
+                               "、".join(v["label"] + " lib " + "/".join(
+                                   h[:12] for h in _lib_hash_of(v)) + "… zip "
                                          + v["orig_zip"][:12] + "…" for v in PROFILES.values())))
     prof = p_lib
     step("识别构建", True, prof["label"])
@@ -1168,7 +1179,7 @@ def revert():
     p_zip = detect_zip_profile(sh2)
     zip_ok = bool(p_zip) and (p_lib is None or p_zip["id"] == p_lib["id"])
     good = bool(p_lib) and zip_ok
-    exp_lib = p_lib["orig_lib"] if p_lib else "未知"
+    exp_lib = sh1 if (p_lib and sh1 in _lib_hash_of(p_lib)) else (p_lib["orig_lib"] if p_lib else "未知")
     exp_zip = p_lib["orig_zip"] if (p_lib and zip_ok) else (p_zip["orig_zip"] if p_zip else "未知")
     checks = [
         {"id": 1, "expect": exp_lib[:16], "got": sh1[:16], "ok": bool(p_lib)},
@@ -1180,8 +1191,8 @@ def revert():
             trs_state.set_sr(0)
         except Exception:
             pass
-    supported = "、".join("%s lib %s… / zip %s…" % (v["label"], v["orig_lib"][:12],
-                                                  v["orig_zip"][:12])
+    supported = "、".join("%s lib %s… / zip %s…" % (
+        v["label"], "/".join(h[:12] for h in _lib_hash_of(v)), v["orig_zip"][:12])
                           for v in PROFILES.values())
     return {"ok": good,
             "build": p_lib["label"] if good else "未知构建",
