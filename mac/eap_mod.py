@@ -56,6 +56,11 @@ EAP_FEATURES = [
     ("FEATURE_useWayLaneProb", "true"),
     ("FEATURE_actuallySmartSummonEnabled", "true"),
     ("FEATURE_teslaAutoparkDisabled", "false"),
+]
+# 仅 AMD 300.12 需要：200.11 的车机授权是 Basic（ldvs 读到 VAPI_autopilotBase,Basic），
+# 写 Enhanced 会被网关抹回并触发 CarConfigChangeProcessRestarter —— 就是 PR40 修掉的
+# 重启循环；且 apply 的回读校验会在 200.11 上恒失败、把整个 EAP 回滚掉。只在 300.12 路径带。
+EAP_FEATURES_AMD30012 = [
     ("VAPI_autopilotBase", "Enhanced"),
 ]
 # 可选开关（eap.conf 打开才保持；默认关）
@@ -266,14 +271,18 @@ def _amd30012_restore():
     return ok, (out or err).strip()
 
 
-def _features_str():
-    return " ".join("%s=%s" % (k, v) for k, v in EAP_FEATURES)
+def _features_list(is_amd30012=False):
+    return EAP_FEATURES + (EAP_FEATURES_AMD30012 if is_amd30012 else [])
 
 
-def _keepalive_rendered():
+def _features_str(is_amd30012=False):
+    return " ".join("%s=%s" % (k, v) for k, v in _features_list(is_amd30012))
+
+
+def _keepalive_rendered(is_amd30012=False):
     return (KEEPALIVE.replace("%EAP_DIR%", EAP_DIR)
             .replace("%EAP_PID%", EAP_PID)
-            .replace("%EAP_FEATURES%", _features_str()))
+            .replace("%EAP_FEATURES%", _features_str(is_amd30012)))
 
 
 def status():
@@ -402,7 +411,7 @@ def apply(do_autostart=True):
     else:
         steps.append({"step": "AMD 300.12 重启补丁预检", "ok": True, "detail": "精确 SHA-256 与挂载回读通过"})
 
-    ka = _keepalive_rendered()
+    ka = _keepalive_rendered(is_amd30012)
     cmd = ("mkdir -p %s && printf '%%s' %s | base64 -d > %s && chmod 755 %s && "
            "rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup && "
            "printf '%%s' %s | base64 -d > %s && echo ok"
@@ -441,7 +450,7 @@ def apply(do_autostart=True):
         if "," in line:
             k, _, v = line.partition(",")
             got[k.strip()] = v.strip()
-    expected = dict(EAP_FEATURES)
+    expected = dict(_features_list(is_amd30012))
     expected["VAPI_autopilot"] = "Enhanced"
     applied_ok = all(got.get(k) == v for k, v in expected.items())
     steps.append({"step": "立即应用一轮（VAPI_autopilot / EAP 开关）", "ok": applied_ok,

@@ -2098,11 +2098,13 @@ def apply(patches=None, do_restart=True, defer_restart=False):
             return _done({"ok": False, "msg": "A 区未启用：请先启用并确认 summon 组的‘配置变化不自动重启’补丁已挂载",
                           "steps": [{"step": "summon 重启保护预检", "ok": False,
                                      "detail": "state=%s mounted=%s" % (summon.get("state"), summon.get("mounted"))}]})
-        if noelon.get("state") == "on":
-            return _done({"ok": False, "msg": "A 区未启用：noelon 与实时摄像头服务冲突，请先回滚 noelon",
-                          "steps": [{"step": "noelon 冲突预检", "ok": False, "detail": "noelon=on"}]})
+        # noelon 只在它还会桩化 hermes-livestream 时才与实时画面冲突；现行 noelon
+        # 已保留该服务，可与 A 区共存。按 noelon 的目标清单判断，别一刀切拒绝。
+        if noelon.get("state") == "on" and HERMES_SVC in getattr(car_patch, "NOELON_SVCS", []):
+            return _done({"ok": False, "msg": "A 区未启用：当前 noelon 会桩化 %s，与实时摄像头服务冲突，请先回滚 noelon" % HERMES_SVC,
+                          "steps": [{"step": "noelon 冲突预检", "ok": False, "detail": "noelon=on 且含 %s" % HERMES_SVC}]})
         steps.append({"step": "配置重启保护/noelon 预检", "ok": True,
-                      "detail": "summon 已挂载；noelon 未启用"})
+                      "detail": "summon 已挂载；noelon=%s（%s 未被桩化）" % (noelon.get("state"), HERMES_SVC)})
 
     # 0a) 清旧 /var/car-menu 与来自旧路径的挂载（升级未重启时避免挂载错位 / /var 继续满）
     lg = legacy_cleanup()

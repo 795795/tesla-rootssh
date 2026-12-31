@@ -816,6 +816,25 @@ class TestEapFailClosedHardening(unittest.TestCase):
         self.assertIn('if [ "$n" -ge 1 ]; then', script)
         self.assertIn("不再自动重写", script)
 
+    def test_restore_runs_summon_before_drivemodes_and_allows_noelon_with_a_zone(self):
+        # PR40 之后 drivemodes/EAP 都要 summon 已挂载；trs_state 的组顺序不可信，重放要先 summon
+        import restore
+        import car_patch
+        order = []
+        fake_state = {"groups": ["drivemodes", "noelon", "summon", "vent"]}
+        with mock.patch.object(restore.trs_state, "get", return_value=fake_state), \
+                mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.car_patch, "apply_lib",
+                                  side_effect=lambda g, restart=False: (order.append(g) or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore.car_patch, "apply_noelon",
+                                  side_effect=lambda: (order.append("noelon") or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore, "_restart_services_once", return_value={"ok": True, "msg": "ok"}):
+            restore.restore()
+        self.assertEqual(order[0], "summon")
+        self.assertLess(order.index("summon"), order.index("drivemodes"))
+        # noelon 现版本保留 hermes-livestream：A 区不再被它拦住
+        self.assertNotIn(car_patch.mcu_mod.HERMES_SVC, car_patch.NOELON_SVCS)
+
     def test_eap_apply_readback_includes_vapi_autopilotbase(self):
         # EAP_FEATURES 含 VAPI_autopilotBase，apply 的回读 grep 清单也必须含它，否则 applied_ok 恒假
         import eap_mod
@@ -835,6 +854,16 @@ class TestEapFailClosedHardening(unittest.TestCase):
                 mock.patch.object(eap_mod, "revert", return_value={"ok": True}):
             eap_mod.apply(do_autostart=False)
         self.assertTrue(any("VAPI_autopilotBase" in c for c in seen))
+        # 200.11（非 300.12）不能把 VAPI_autopilotBase 写进 keepalive：它在本车是 Basic，
+        # 写 Enhanced 会触发配置重启循环（PR40 修的），回读也会恒失败导致整个 EAP 回滚
+        self.assertNotIn("VAPI_autopilotBase", eap_mod._features_str(False))
+        self.assertIn("VAPI_autopilotBase", eap_mod._features_str(True))
+        kv_false = [l for l in eap_mod._keepalive_rendered(False).splitlines()
+                    if "for kv in" in l][0]
+        kv_true = [l for l in eap_mod._keepalive_rendered(True).splitlines()
+                   if "for kv in" in l][0]
+        self.assertNotIn("VAPI_autopilotBase", kv_false)
+        self.assertIn("VAPI_autopilotBase=Enhanced", kv_true)
 
     def test_mac_windows_eap_scripts_stay_identical(self):
         mac = Path(ROOT, "mac", "eap_mod.py").read_bytes()
