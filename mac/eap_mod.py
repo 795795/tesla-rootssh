@@ -170,9 +170,9 @@ vapi_guard() {  # $1 = 当前读到的 VAPI_autopilot 值
   esac
   [ -f "$VAPI_GAVEUP" ] && return 0
   [ "$now" -lt "$next" ] && return 0    # 退避窗口内：先不写，避免又触发重启
-  # 已经写过一次仍被回落：不再自动重写。对未知固件，重复写入会重复触发
-  # CarConfigChangeProcessRestarter；需要人工检查固件适配后再重新 apply。
-  if [ "$n" -ge 1 ]; then
+  # 达到重试上限仍被回落：不再自动重写，避免 QtCar 重启循环；
+  # 需要人工检查固件适配后再重新 apply。
+  if [ "$n" -ge %VAPI_MAX% ]; then
     : > "$VAPI_GAVEUP"
     log "VAPI_autopilot 首次写入后仍被抹回 $v：停手，不再自动重写以避免 QtCar 重启循环"
     return 0
@@ -337,15 +337,16 @@ def _atom30012_restore():
     return _direct_guard_restore("atom30012")
 
 
-def _features_list(is_amd30012=False):
-    return EAP_FEATURES + (EAP_FEATURES_AMD30012 if is_amd30012 else [])
+def _features_list(is_amd30012=False, include_base=True):
+    return EAP_FEATURES + (EAP_FEATURES_AMD30012 if (is_amd30012 and include_base) else [])
 
 
-def _features_str(is_amd30012=False):
-    return " ".join("%s=%s" % (k, v) for k, v in _features_list(is_amd30012))
+def _features_str(is_amd30012=False, include_base=True):
+    return " ".join("%s=%s" % (k, v) for k, v in _features_list(is_amd30012, include_base))
 
 
-def _keepalive_rendered(is_amd30012=False, guard_sha="", guard_lib=ATOM30012_LIB):
+def _keepalive_rendered(is_amd30012=False, guard_sha="", guard_lib=ATOM30012_LIB,
+                        include_base=True, vapi_max=1):
     guard_check = ""
     if guard_sha:
         # 重启后 bind-mount 会失效，但 /home 里的 keepalive 仍由 fixip.sh 拉起。
@@ -361,12 +362,13 @@ def _keepalive_rendered(is_amd30012=False, guard_sha="", guard_lib=ATOM30012_LIB
             "  fi\n"
             "  rm -f \"$D/.guard.missing\"\n"
         ) % (guard_lib, guard_sha)
-    orig_keys = ["VAPI_autopilot"] + [k for k, _ in _features_list(is_amd30012)]
+    orig_keys = ["VAPI_autopilot"] + [k for k, _ in _features_list(is_amd30012, include_base)]
     orig_keys += [f for _, f, _ in EAP_OPTIONAL]
     orig_pattern = "|".join(sorted(set(orig_keys)))
     return (KEEPALIVE.replace("%EAP_DIR%", EAP_DIR)
             .replace("%EAP_PID%", EAP_PID)
-            .replace("%EAP_FEATURES%", _features_str(is_amd30012))
+            .replace("%EAP_FEATURES%", _features_str(is_amd30012, include_base))
+            .replace("%VAPI_MAX%", str(int(vapi_max)))
             .replace("%ORIG_KEYS%", orig_pattern)
             .replace("%GUARD_CHECK%", guard_check))
 
@@ -566,7 +568,12 @@ def apply(do_autostart=True):
                       "detail": "精确 SHA-256 与挂载回读通过"})
 
     guard_sha = ATOM30012_PATCHED_SHA if guard_id == "atom30012" else ""
-    ka = _keepalive_rendered(is_guard, guard_sha=guard_sha)
+    # Atom 走旧的 300.12 策略：不写 VAPI_autopilotBase（保持 Basic），并允许
+    # QtCar 启动后再补写一次 VAPI_autopilot。AMD 路径保持现有行为。
+    include_base = guard_id == "amd30012"
+    vapi_max = 2 if guard_id == "atom30012" else 1
+    ka = _keepalive_rendered(is_guard, guard_sha=guard_sha,
+                             include_base=include_base, vapi_max=vapi_max)
     cmd = ("mkdir -p %s && printf '%%s' %s | base64 -d > %s && chmod 755 %s && "
            "rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup && "
            "printf '%%s' %s | base64 -d > %s && echo ok"
@@ -605,7 +612,7 @@ def apply(do_autostart=True):
         if "," in line:
             k, _, v = line.partition(",")
             got[k.strip()] = v.strip()
-    expected = dict(_features_list(is_guard))
+    expected = dict(_features_list(is_guard, include_base=include_base))
     expected["VAPI_autopilot"] = "Enhanced"
     applied_ok = all(got.get(k) == v for k, v in expected.items())
     steps.append({"step": "立即应用一轮（VAPI_autopilot / EAP 开关）", "ok": applied_ok,
@@ -642,6 +649,14 @@ def apply(do_autostart=True):
             steps.append({"step": "启动并稳定性验证 %s" % svc, "ok": healthy,
                           "detail": (o or e).strip()[-200:] or "服务未报告稳定 run 状态"})
 
+    if guard_id == "atom30012":
+        # 旧策略：第一次 VAPI 写入发生在 QtCar 启动前，QtCar 启动会把它重置为
+        # Basic；keepalive 在 30s 退避窗后补写一次（最多两次写入）。这里等窗口
+        # 过去再最终回读，避免提前判定失败。
+        steps.append({"step": "等待启动后的 VAPI 补写窗口（36s）", "ok": True,
+                      "detail": "Base 保持 Basic；guard 已加载，允许启动后补写一次 VAPI_autopilot"})
+        time.sleep(36)
+
     if do_autostart:
         hok, hdet = _install_autostart_hook()
         steps.append({"step": "写开机自启钩子（fixip.sh）", "ok": hok,
@@ -651,7 +666,8 @@ def apply(do_autostart=True):
     # Basic，仍报成功（issue #64）。失败必须回滚，不能把「写进去过」当成功。
     final_expected = {"VAPI_autopilot": "Enhanced"}
     if is_guard:
-        final_expected["VAPI_autopilotBase"] = "Enhanced"
+        if include_base:
+            final_expected["VAPI_autopilotBase"] = "Enhanced"
         final_expected["GUI_actuallySmartSummonAvailable"] = "true"
         final_expected["GUI_useAutopark2"] = "true"
     final_ok = False
@@ -686,7 +702,8 @@ def apply(do_autostart=True):
         pass
     msg = "EAP 已启用（无模块·sdv 开关法）。keepalive 每 5 秒保持；车机重启后由 fixip.sh 自动拉起。"
     if guard_id == "atom30012":
-        msg = ("EAP 已启用（Atom 300.12 实验路径，重启保护已挂载）。keepalive 每 5 秒保持；"
+        msg = ("EAP 已启用（Atom 300.12 旧式策略：VAPI_autopilot=Enhanced、"
+               "VAPI_autopilotBase 保持 Basic，guard 已挂载）。keepalive 每 5 秒保持；"
                "车机重启后 guard 会丢失，keepalive 检测到 guard 缺失会跳过 VAPI 写入，"
                "请用『E 车机重启后一键恢复』重新挂载 guard。")
     return {"ok": True,

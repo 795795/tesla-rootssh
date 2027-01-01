@@ -106,10 +106,20 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
         self.assertIn("跳过写入", script)
         self.assertIn("guard not active", script)
         self.assertIn("VAPI_autopilotBase=Enhanced", script)
-        # record_orig 只记录 EAP 会写的键，guard 构建必须包含 Base，不能记录全部 FEATURE_*
+        # record_orig 只记录 EAP 会写的键，AMD/guard 构建包含 Base，不能记录全部 FEATURE_*
         self.assertIn("VAPI_autopilotBase", script)
         self.assertIn("FEATURE_dasLaneSupportSystemEnabled", script)
         self.assertNotIn("FEATURE_[A-Za-z0-9_]+", script)
+        legacy = eap_mod._keepalive_rendered(
+            True, eap_mod.ATOM30012_PATCHED_SHA, include_base=False, vapi_max=2)
+        feature_line = next(l for l in legacy.splitlines() if "for kv in" in l)
+        self.assertNotIn("VAPI_autopilotBase", feature_line)
+        self.assertIn('if [ "$n" -ge 2 ]', legacy)
+        grep_line = next(l for l in legacy.splitlines()
+                         if "$LDVS" in l and "grep -E '^(" in l)
+        self.assertNotIn("VAPI_autopilotBase", grep_line)
+        self.assertNotIn("VAPI_autopilotBase", eap_mod._features_str(True, False))
+        self.assertIn("VAPI_autopilotBase", eap_mod._features_str(True, True))
         # guard 检查必须在 record_orig / vapi_guard 写入前
         once_pos = script.index("once() {")
         self.assertLess(script.index(".guard.missing", once_pos),
@@ -151,6 +161,7 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
                 mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
                 mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(True, "ATOM30012")), \
                 mock.patch.object(eap_mod, "ssh_ok", side_effect=fake), \
+                mock.patch.object(eap_mod.time, "sleep", return_value=None) as sleepm, \
                 mock.patch.object(car_patch, "status", side_effect=AssertionError("Atom 不应再检查 summon")), \
                 mock.patch.object(trs_state, "set_flag", return_value=True) as setf:
             result = eap_mod.apply(do_autostart=False)
@@ -172,6 +183,10 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
         self.assertIsNotNone(ka)
         self.assertIn(eap_mod.ATOM30012_PATCHED_SHA, ka)
         self.assertIn(".guard.missing", ka)
+        self.assertIn('if [ "$n" -ge 2 ]', ka)
+        feature_line = next(l for l in ka.splitlines() if "for kv in" in l)
+        self.assertNotIn("VAPI_autopilotBase", feature_line)
+        sleepm.assert_any_call(36)
 
     def test_apply_atom_rolls_back_if_final_vapi_falls_back(self):
         seen = []
