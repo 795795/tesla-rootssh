@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Atom 300.12 EAP 离线适配：精确 guard、重启后 keepalive 保护、回滚路径。"""
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAC_DIR = os.path.join(ROOT, "mac")
+if MAC_DIR not in sys.path:
+    sys.path.insert(0, MAC_DIR)
+
+import car_patch  # noqa: E402
+import eap_mod  # noqa: E402
+import trs_state  # noqa: E402
+
+
+class TestAtomGuard(unittest.TestCase):
+    def test_constants_are_distinct_from_amd_and_b_group(self):
+        self.assertEqual(len(eap_mod.ATOM30012_ORIG_SHA), 64)
+        self.assertEqual(len(eap_mod.ATOM30012_PATCHED_SHA), 64)
+        self.assertEqual(eap_mod.ATOM30012_RESTART_OFF, 0x4756e0)
+        self.assertNotEqual(eap_mod.ATOM30012_ORIG_SHA, eap_mod.AMD30012_ORIG_SHA)
+        self.assertNotEqual(eap_mod.ATOM30012_COPY, eap_mod.AMD30012_COPY)
+        self.assertNotEqual(eap_mod.ATOM30012_COPY, car_patch.FILES["CU"]["copy"])
+        self.assertTrue(eap_mod.ATOM30012_COPY.startswith("/home/tesla/car-menu/"))
+
+    def test_atom_prepare_command_targets_exact_build_and_hashes(self):
+        cmds = []
+
+        def fake(cmd, timeout=60):
+            cmds.append(cmd)
+            return True, "ATOM30012", ""
+
+        with mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            ok, detail = eap_mod._atom30012_prepare()
+        self.assertTrue(ok)
+        self.assertEqual(detail, "ATOM30012")
+        cmd = cmds[0]
+        self.assertIn(eap_mod.ATOM30012_ORIG_SHA, cmd)
+        self.assertIn(eap_mod.ATOM30012_PATCHED_SHA, cmd)
+        self.assertIn(eap_mod.ATOM30012_COPY, cmd)
+        self.assertIn(str(eap_mod.ATOM30012_RESTART_OFF), cmd)
+        self.assertIn("mount --bind", cmd)
+        self.assertIn("PATCH_COPY_BAD", cmd)
+        self.assertIn("TARGET_HASH_BAD", cmd)
+        self.assertNotIn("/var/car-menu", cmd)
+
+    def test_atom_restore_targets_atom_copy_and_xpin(self):
+        cmds = []
+
+        def fake(cmd, timeout=60):
+            cmds.append(cmd)
+            return True, "ATOM30012", ""
+
+        with mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            ok, detail = eap_mod._atom30012_restore()
+        self.assertTrue(ok)
+        self.assertIn("ATOM30012", detail)
+        cmd = cmds[0]
+        self.assertIn(eap_mod.ATOM30012_COPY, cmd)
+        self.assertIn(eap_mod.ATOM30012_PATCHED_SHA, cmd)
+        self.assertIn("/home/thirdparty/eap-patch/.atom30012.xpin", cmd)
+
+    def test_libcheck_reports_unknown_file(self):
+        fd, path = tempfile.mkstemp()
+        os.write(fd, b"not a tesla library")
+        os.close(fd)
+        try:
+            r = eap_mod.libcheck(path)
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["state"], "unknown")
+        finally:
+            os.unlink(path)
+
+
+class TestAtomKeepaliveAndApply(unittest.TestCase):
+    def test_atom_keepalive_has_guard_hash_selfcheck_and_30012_features(self):
+        script = eap_mod._keepalive_rendered(True, eap_mod.ATOM30012_PATCHED_SHA)
+        self.assertIn("sha256sum /usr/tesla/UI/lib/libQtCarUtils.so.1.0.0", script)
+        self.assertIn(eap_mod.ATOM30012_PATCHED_SHA, script)
+        self.assertIn(".guard.missing", script)
+        self.assertIn("跳过写入", script)
+        self.assertIn("guard not active", script)
+        self.assertIn("VAPI_autopilotBase=Enhanced", script)
+        # guard 检查必须在 record_orig / vapi_guard 写入前
+        once_pos = script.index("once() {")
+        self.assertLess(script.index(".guard.missing", once_pos),
+                        script.index("record_orig", once_pos))
+        # 非 guard 构建不注入该检查，行为保持原样
+        self.assertNotIn(".guard.missing", eap_mod._keepalive_rendered(False))
+        # AMD 路径默认仍按旧行为（不传 guard_sha）
+        self.assertNotIn(".guard.missing", eap_mod._keepalive_rendered(True))
+
+    def test_apply_atom_uses_guard_without_summon_precondition(self):
+        seen = []
+
+        def fake(cmd, timeout=90):
+            seen.append(cmd)
+            if "base64 -d" in cmd:
+                return True, "ok\n", ""
+            if "sv stop" in cmd:
+                return True, "stopped\n", ""
+            if "FEATURE_dasLaneSupportSystemEnabled" in cmd:
+                return True, "\n".join([
+                    "VAPI_autopilot,Enhanced",
+                    "VAPI_autopilotBase,Enhanced",
+                    "FEATURE_dasLaneSupportSystemEnabled,true",
+                    "FEATURE_dasDriveOnNavEnabled,true",
+                    "FEATURE_dasDriveOnNavMapsOkay,true",
+                    "FEATURE_enableTeslaLanePositionAlgo,true",
+                    "FEATURE_useWayLaneProb,true",
+                    "FEATURE_actuallySmartSummonEnabled,true",
+                    "FEATURE_teslaAutoparkDisabled,false",
+                ]) + "\n", ""
+            if "SERVICE_STABLE" in cmd:
+                return True, "run: qtcar: (pid 10) 1s\nrun: qtcar: (pid 10) 2s\nSERVICE_STABLE\n", ""
+            if "setsid" in cmd:
+                return True, "launched\n", ""
+            return True, "VAPI_autopilot,Enhanced\nGUI_actuallySmartSummonAvailable,true\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(True, "ATOM30012")), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake), \
+                mock.patch.object(car_patch, "status", side_effect=AssertionError("Atom 不应再检查 summon")), \
+                mock.patch.object(trs_state, "set_flag", return_value=True) as setf:
+            result = eap_mod.apply(do_autostart=False)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("Atom 300.12", result["msg"])
+        setf.assert_called_once_with("eap", True)
+        self.assertTrue(any("sv stop qtcar" in c for c in seen))
+        self.assertTrue(any("sv start qtcar" in c for c in seen))
+        self.assertTrue(any("VAPI_autopilotBase" in c for c in seen))
+        # 写 keepalive 的命令里应该带经过 guard hash 的自检脚本；base64 解出来检查
+        import base64
+        import re
+        ka = None
+        for c in seen:
+            m = re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > " + re.escape(eap_mod.EAP_SH), c)
+            if m:
+                ka = base64.b64decode(m.group(1)).decode("utf-8")
+                break
+        self.assertIsNotNone(ka)
+        self.assertIn(eap_mod.ATOM30012_PATCHED_SHA, ka)
+        self.assertIn(".guard.missing", ka)
+
+    def test_apply_atom_guard_failure_aborts_before_writes(self):
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(False, "TARGET_HASH_BAD")), \
+                mock.patch.object(eap_mod, "_atom30012_abort_prepare", return_value=(True, "PREPARE_CLEANUP_OK")), \
+                mock.patch.object(eap_mod, "ssh_ok") as remote:
+            result = eap_mod.apply(do_autostart=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("Atom 300.12 适配准备/校验失败", result["msg"])
+        remote.assert_not_called()
+
+    def test_apply_unknown_build_still_requires_summon(self):
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(False, "OTHER")), \
+                mock.patch.object(car_patch, "status", return_value={"ok": True, "groups": {
+                    "summon": {"state": "off", "mounted": False}}}), \
+                mock.patch.object(eap_mod, "ssh_ok") as remote:
+            result = eap_mod.apply(do_autostart=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("必须先确认 summon", result["msg"])
+        remote.assert_not_called()
+
+
+class TestAtomRevertAndStatus(unittest.TestCase):
+    def test_revert_runs_both_guards_and_clears_eap_state(self):
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", return_value=(True, "restored\n", "")), \
+                mock.patch.object(eap_mod, "_remove_autostart_hook", return_value=(True, "removed")), \
+                mock.patch.object(eap_mod, "_amd30012_restore", return_value=(True, "OTHER")), \
+                mock.patch.object(eap_mod, "_atom30012_restore", return_value=(True, "ATOM30012")), \
+                mock.patch.object(trs_state, "set_flag", return_value=True) as setf:
+            result = eap_mod.revert()
+        self.assertTrue(result["ok"], result)
+        names = [s["step"] for s in result["steps"]]
+        self.assertIn("还原 AMD 300.12 QtCar 重启补丁", names)
+        self.assertIn("还原 Atom 300.12 QtCar 重启补丁", names)
+        setf.assert_called_once_with("eap", False)
+
+    def _status(self, libhash):
+        base = ("__B__\n"
+                "eapdir=no\nka=yes\ndis=no\nhook=1\npid=\nrunning=no\n"
+                "vapi=Enhanced\nsummon=false\nautopark=true\nvretry=\nvgaveup=no\nvbase=Enhanced\n"
+                "__E__\n")
+
+        def fake(cmd, timeout=40):
+            if cmd.strip().startswith("sha256sum "):
+                return True, libhash + "\n", ""
+            return True, base, ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            return eap_mod.status()
+
+    def test_status_reports_guard_missing_after_reboot(self):
+        r = self._status(eap_mod.ATOM30012_ORIG_SHA)
+        self.assertEqual(r["guard"], "none")
+        self.assertFalse(r["flags"]["eap_guard_active"])
+        self.assertIn("guard", r.get("msg", ""))
+
+    def test_status_reports_atom_guard_active(self):
+        r = self._status(eap_mod.ATOM30012_PATCHED_SHA)
+        self.assertEqual(r["guard"], "atom30012")
+        self.assertTrue(r["flags"]["eap_guard_active"])
+
+
+if __name__ == "__main__":
+    unittest.main()
