@@ -20,7 +20,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 - [双平台对照](#双平台对照)
 - [仓库结构](#仓库结构)
 - [快速开始](#快速开始)
-- [五个页面](#五个页面)
+- [七个页面](#七个页面)
 - [从源码构建](#从源码构建)
 - [实现细节与已知坑](#实现细节与已知坑)
 - [常见问题](#常见问题)
@@ -143,7 +143,7 @@ LBA 0..20 的 blob 一样，**只有 LBA 131072 的代理不同**（`--agent ssh
 | 防火墙 | `netsh advfirewall` | 首次监听系统弹窗「允许来电连接」 |
 | 业务脚本 | `agent_server.py` / `rev_ssh_server.py` / `fixip.template.sh` / `a.sh` / 密钥 —— **与原版逐字节一致** | 同上，同一份文件 |
 | 卡密验证 | 原版 `trs-activate.pages.dev` + 绑机 —— **已移除** | 同，已移除 |
-| 启动页调试 | 环境变量 `TRS_PAGE=1..5` | 环境变量 `ROOTSSH_PAGE=home/config/cmd/files/ai` |
+| 启动页调试 | 环境变量 `TRS_PAGE=1..7` | 环境变量 `ROOTSSH_PAGE=home/config/cmd/files/ai/mcu/assistant` |
 | 崩溃日志 | `%APPDATA%\TeslaRootSSH\crash.log` | `~/Library/Application Support/TeslaRootSSH/` |
 
 `car_config.py` 是唯一有平台差异的业务脚本：Windows 分支把备份写到 `%APPDATA%\TeslaRootSSH\backups` 并强制 stdout 为 UTF-8（见[已知坑](#实现细节与已知坑)）。
@@ -155,7 +155,7 @@ LBA 0..20 的 blob 一样，**只有 LBA 131072 的代理不同**（`--agent ssh
 ```
 tesla-rootssh/
 ├── win/                      Windows 版（.NET 10 WinForms）
-│   ├── *.cs                  界面 + 业务（Page*.cs 对应五个页签）
+│   ├── *.cs                  界面 + 业务（Page*.cs 对应七个页签）
 │   ├── TeslaRootSSH.csproj
 │   ├── app.manifest
 │   ├── catalog.tsv           车机配置项候选表（320 项）
@@ -163,8 +163,9 @@ tesla-rootssh/
 │       ├── agent_server.py   HTTP :8000
 │       ├── rev_ssh_server.py 反向 SSH :2222
 │       ├── car_config.py     配置读写 / dump / export
+│       ├── assistant_mod.py  ⑦ 豆包语音控车开关（--status --apply --revert）
 │       ├── fixip.template.sh 车机脚本模板
-│       ├── sshkey.py         本机密钥生成（id_tesla / id_rev / host_rev_key）
+│       └── sshkey.py         本机密钥生成（id_tesla / id_rev / host_rev_key）
 │       └── a.sh              车机常驻 agent（可选）
 ├── mac/                      macOS 版（SwiftUI）
 │   ├── app/RootSSH/main.swift
@@ -250,7 +251,7 @@ sudo .venv/bin/python lvm_usb.py --send-cmd "id; uname -a" /dev/rdiskN
 
 ---
 
-## 五个页面
+## 七个页面
 
 | 页签 | 作用 |
 |---|---|
@@ -260,6 +261,8 @@ sudo .venv/bin/python lvm_usb.py --send-cmd "id; uname -a" /dev/rdiskN
 | **④ 文件管理** | `ls -la` 浏览、编辑保存（自动生成 `.bak`）、还原 `.bak`、上传 / 下载（scp 走 :2200） |
 | **⑤ AI 帮改** | 填你自己的 OpenAI 兼容中转地址 / Key / 模型；AI **只从内置候选里选**可改项，写入仍走车机 `sdv` 并回读校验 |
 | **⑥ 车机补丁** | 都是「改车机自带二进制 / 库 → bind-mount 覆盖 → 重启服务」，不改 `/usr` 原件，车机重启后失效需重跑。**A 哨兵回放**：按**符号名**定位 `QtCarServer` 的 `hasMobileDashcamViewer / mobileDashcamViewerEnabled / hasWebcamFeature`（不再写死偏移）+ `libQtCarGUI` 三处（CN 跳转改 jmp、入口恒 true、`WebcamSwitch::updateSwitch` 去 premium 门控），建远程录像标志文件，并做**实时哨兵**（`hermes-livestream` 去 factory 门控 + `GUI_mobileCameraAccessEnabled=true`）；另有独立按钮**能力全放开**（参考 ZZctines/tesla-infoz-webcam-unlock）：对 `QtCarServer / libQtCarGUI / libQtCarVAPI` 三库按符号名把 10 个 `VehicleUtils` 摄像头能力函数（Capabilities / Feature / MobileDashcam / Summon / Selfie / SentryPreviews / CabinCamera / Photobooth）入口打成 `b001c39090` 恒 true + GUI 的 `WebCamSettings::isAvailable`，另建 `remote_photobooth_enabled`；**不闪灯**（独立按钮）：按符号名定位 `WebcamCommandHandler::headlightTimerTick()`，入口 3 字节换 `31 c0 c3`（`xor eax,eax; ret`，原厂 `41 57 41` 整段替换才栈平衡）—— 这个 tick 在摄像头会话激活期间把 `GUI_headLightFlashRequest` 写成 1，短路后开实时摄像头大灯不再闪；视频 / 音频 / WebRTC 与接近灯、回家照明、远光、转向灯全不动，跟 A 区共用 `/tmp/QtCarServer.patched` 副本，A 区重跑时会自动补回这 3 字节；**B 库补丁组**：`vent`（副驾出风 / 欢迎动画）、`theater`（剧场 / 全挡视频 / 挡内全屏 / Boombox）、`drivemodes`（加速模式 / 牵引力 / TLSSC / 自动换挡：GUI+VAPI 门控并写 `FEATURE_autoshiftDREnabled=true`，回滚恢复原值 / AP 限速 / USS 十区）、`otahide`（关闭 OTA / 屏蔽更新弹窗）、`summon`（智能召唤 10000m / 配置变化不重启）、`fsd`（FSD 控制权 / 全能力放开 24 处）、`noelon`（17 个服务桩 + odin 远程执行面封堵）；**C SR 显示增强**：`libApVizGodot` 18 处 dd 补丁 + 注入 lane_smooth 代码页 + `ap_visualization.zip` shader / 配色改写；**D EAP 无模块**（sdv 开关法）：AMD 300.12 精确哈希走独立 `libQtCarUtils` 适配；其它构建必须先确认 `summon` 配置变化不自动重启补丁已挂载，再写 `VAPI_autopilot=Enhanced(2)` + 一组 EAP `FEATURE_*` 开关。keepalive 在 VAPI 首次写入被回落后停止重写，避免重复触发配置重启；`/home/tesla/fixip.sh` 开机自启，不碰证书 / FSD 专属开关；**E 车机重启后一键恢复**：每次启用都记进 `/home/tesla/.trs_state.json`（`/home` 重启保留），重启后照单重放 |
+
+| **⑦ 豆包语音控车** | 只管开 / 关：**启用豆包控车** = `/var/etc/features/grok` 改名 `grok.bak_<ts>` 留备份 → `car-assist` 启动参数由 `--ass=grok` 变 `--ass=doubao`（DV `GUI_assistant=doubao`）+ 建 `/var/etc/features/speechrec` 拉起 `qtcar-speechrecognizer` + 补 `/run/appstore/run-modes/sentry/` 下 `car-assist / wake-word / qtcar-speechrecognizer / tesla-tts-service` 四个软链 + **装控车桥** `/home/thirdparty/doubao-bridge/doubao_bridge.sh`（见下）+ 写 `/home/tesla/fixip.sh` 开机自启钩子；**禁用并还原 grok** = 备份改回原名、删 speechrec 特征、停桥 + 删脚本 + 删钩子、重启 car-assist。状态回读 `GUI_assistant / GUI_carAssistState / GUI_carAssistErrorCode` + 服务与 sentry 链接 + 控车桥（已装/在跑/钩子）+ bridge.log 末行。**控车桥为什么要**：CN 云端对豆包只回语音（`updateGrokResponse.action_name` 恒 `askGrokResponse`、文本「我现在还不会做这个，你可以试试用车机语音助手来操作」），`handle_commands` 在日志里恒 0 —— 云端不下发车控；于是桥自己盯 `com.tesla.CarAssist.updateUserRequest` 的 ASR 识别文本，按本地意图表调 `CarAssistHVAC / CarAssistControls / CarAssistMedia / CarAssistNavigationV2`（都是免鉴权 D-Bus），成功后用 `TextToSpeech.sayVoiceCommandAck` 播报；长按方向盘语音键 `STW_rightTop` ≥650ms 触发 `VoiceButtonPressed` + `GrokModeEngaged("doubao")` 建会话。实测：注入「打开空调 / 温度调到二十六度 / 温度调到十八度 / 解锁车门 / 下一首 / 导航去公司」都能命中并返回 `(0,)`，`GUI_hvacLeftTempRequest` 26→18 有变化。CN 车上云端语音会话不通（按语音键只建会话 10 秒超时，`GUI_carAssistState` 停在 `Error/ClientDisconnected` 属已知，不代表没启用） |
 
 `catalog.tsv` 格式：`键名 \t 类型 \t 模块 \t 中文说明 \t 默认值 \t ...`（320 项，可自行扩充）。
 
@@ -365,7 +368,7 @@ EAP 的 `VAPI_autopilot=Enhanced` 在 AMD 300.12 上会触发 `CarConfigChangePr
 
 1. 更新到新版本，点「启动服务」先生成本机新密钥；
 2. 车机侧删掉旧公钥：`/home/tesla/.ssh/authorized_keys`、`/root/.ssh/authorized_keys`（还有 tesla.toolbox 的 `/opt/games/var/WebApp.tesla.toolbox/authorized_keys` 里那一行 `…IItNlI1mXE…`）；
-3. 在车机上跑一遍新生成的 `fixip.sh`（重新点「只启动 SSH 通道」或再把 U 盘插一次），新的公钥会被写进去；
+3. 车机上跑一遍新生成的 `fixip.sh`（重新点「只启动 SSH 通道」或再把 U 盘插一次），新的公钥会被写进去；
 4. 确认新密钥能登（`ssh -i ~/Library/Application\ Support/TeslaRootSSH/ssh/id_tesla -p 2200 root@127.0.0.1 id`），旧公钥已经登不上。
 
 旧的 `id_rev` 也一样：新 `fixip.sh` 里写的是本机的新 `id_rev` 私钥，换完就作废。
