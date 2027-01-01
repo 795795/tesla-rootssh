@@ -1,7 +1,9 @@
-# Atom 300.12 EAP 实验适配（离线阶段）
+# Atom 300.12 EAP 实验适配（guard-only 与旧式 VAPI 策略实车验证）
 
-> **状态：guard-only 实车通过；完整 EAP 实车尝试失败（VAPI 回落 Basic）并已回滚。
-> 当前无模块 EAP 方案在这台 Atom 300.12 上不可用。分支基于 v1.1.14。**
+> **状态：guard-only 实车通过；第一次完整 EAP（写 Base）失败并回滚；改用旧式
+> VAPI 策略（Base 保持 Basic + 启动后补写）后实车技术状态成功：VAPI_autopilot=Enhanced、
+> GUI=true，稳定保持超过 2 分钟，当前 EAP 处于启用状态。UI/功能仍需目视确认。
+> 分支基于 v1.1.14。**
 > 这不是上游已验证功能，也不是“保证不出问题”的方案。真车测试前请先看本文最后的
 > “未验证项 / 风险”。
 
@@ -44,8 +46,9 @@ xpin 状态文件        /home/thirdparty/eap-patch/.atom30012.xpin
     abort / restore 逻辑泛化；AMD 的哈希/偏移/功能集保持原样。
   - `apply()` 识别顺序：AMD 精确哈希 → Atom 精确哈希 → 其它构建要求 `summon` 已挂载。
     Atom 走 AMD 同款的“暂停 QtCar → 挂 guard → 写 VAPI → 启动并做 PID 稳定性验证”流程。
-  - Atom 的 EAP features 包含 `VAPI_autopilotBase=Enhanced`（和 AMD 300.12 一致；
-    **这是基于 AMD 行为的假设，尚未实车验证**）。
+  - Atom 采用旧式策略：**不写** `VAPI_autopilotBase`（保持 Basic）；AMD 路径仍写。
+  - keepalive 重试上限可配置：Atom 允许 QtCar 启动后补写一次 VAPI（`vapi_max=2`），
+    apply 在服务稳定后等 36 秒再最终回读。
   - `revert()` 同时清理 AMD / Atom 两种 guard。
   - 新增 `--libcheck PATH`：离线本地核对原厂哈希、偏移字节和补丁后哈希，不连接车机。
 - `mac/atom30012_eap_rollback.sh`：Mac 侧独立回滚入口（默认回滚，`--status` 只读）。
@@ -69,8 +72,8 @@ Atom 直接复用旧逻辑也会中招，因此本分支一并修了：
    `VAPI_autopilot` 已回落 Basic / GUI 为 false 也返回 `ok: true`。
    - 现在服务启动后会重试回读并严格校验：
      `VAPI_autopilot=Enhanced`；
-     guard 构建还要求 `VAPI_autopilotBase=Enhanced`、
-     `GUI_actuallySmartSummonAvailable=true`、`GUI_useAutopark2=true`；
+     guard 构建还要求 `GUI_actuallySmartSummonAvailable=true`、
+     `GUI_useAutopark2=true`；AMD 路径仍要求 `VAPI_autopilotBase=Enhanced`；
    - 任一不符就执行 `revert()` 并返回失败。
 
 ### 重启后的安全保护
@@ -149,13 +152,13 @@ $ .venv/bin/python mac/eap_mod.py --libcheck atom_libQtCarUtils.so.1.0.0
 
 **该轮 guard-only 测试没有执行完整 `--apply`。**
 
-## 完整 EAP 测试结果（2027-01-01，失败并自动回滚）
+## 第一次完整 EAP 测试（写 Base=Enhanced，失败并自动回滚）
 
-在 guard-only 通过后执行了一次完整 `--apply`：
+guard-only 通过后执行了一次完整 `--apply`（当时 Atom 也写 Base）：
 
-- 成功阶段：guard 挂载，EAP 开关与 `VAPI_autopilot` / `VAPI_autopilotBase` 全部写入 Enhanced；
-  QtCar / QtCarVehicle 重启后服务稳定。
-- 最终回读失败（自动回滚）：
+- 成功阶段：guard 挂载，EAP 开关、`VAPI_autopilot=Enhanced`、`VAPI_autopilotBase=Enhanced`
+  当场写入成功；QtCar / QtCarVehicle 重启后服务稳定。
+- 最终回读失败并自动回滚：
   - `VAPI_autopilot = Basic`（回落）
   - `VAPI_autopilotBase = Enhanced`
   - `GUI_actuallySmartSummonAvailable = false`
@@ -163,68 +166,53 @@ $ .venv/bin/python mac/eap_mod.py --libcheck atom_libQtCarUtils.so.1.0.0
 - keepalive 日志：
   - `set VAPI_autopilot 2 (was Basic)；第 1 次，30s 后再试`
   - `VAPI_autopilot 首次写入后仍被抹回 Basic：停手，不再自动重写以避免 QtCar 重启循环`
-- 结论：**guard 能加载且不会让 QtCar 服务崩溃，但它不能阻止 `VAPI_autopilot`
-  被车机/网关抹回 Basic；当前无模块 EAP 方案在这台 Atom 300.12 上没有成功。**
-  这与上游 #64 / #65 的反馈一致。
-- 回滚过程中发现两处清理问题并已修复：
-  - `original.properties` 原来会记录全部 `FEATURE_*`（310 行），其中不可写的键会让
-    顺序 `sdv` 还原循环中途退出；现在只记录 EAP 真正会写的键（含 guard 的
-    `VAPI_autopilotBase`），并跳过 `@invalid`；
-  - 还原循环遇到单键失败不再整段退出，而是继续还原其余键、输出 `FAIL:<key>` 和
-    `RESTORE_TOTAL/FAILED`。
-  - 本次被遗留为 true 的 `FEATURE_enableTeslaLanePositionAlgo` 已手工恢复为基线
-    false；当前 EAP 相关键与基线逐项一致。
-- 测试后已清理 `/home/thirdparty/eap-patch` 测试目录。
+- 结论：**guard 能加载且服务稳定，但写 Base=Enhanced 的策略下 VAPI 会被抹回 Basic。**
 
-最终状态（清理后，只读核对）：
+回滚中顺带修复并验证：
 
-```text
-guard=none, VAPI_autopilot=Basic, VAPI_autopilotBase=Basic
-eap_dir=false, eap_installed=false, eap_running=false, eap_hook=false
-libQtCarUtils sha256 = fe6a68a5…（原厂）
-EAP 相关键与 00:04 基线逐项一致
-```
+- 原始值记录从 310 行全部 `FEATURE_*` 改为只记录 EAP 会写的 10 个键（含 guard 的
+  `VAPI_autopilotBase`），跳过 `@invalid`；
+- `sdv` 还原循环遇单个键失败继续执行，输出 `FAIL:<key>`、`RESTORE_TOTAL/FAILED`；
+- 第一次失败遗留的 `FEATURE_enableTeslaLanePositionAlgo=true` 已恢复为基线 false，
+  EAP 相关键与基线逐项一致；测试目录已清理。
 
-## 后续完整 EAP 尝试步骤（当前方案已失败，仅供参考）
+## 第二次完整 EAP 测试（旧式 VAPI 策略，成功）
 
-> **建议先暂缓上车。** 上游 issue #64（AMD）和 #65（Atom）指出：即使把值写进去
-> 甚至短暂保持 Enhanced，也可能没有真实的 EAP 界面/功能效果（常见解释是 MCU 侧
-> 写值无法覆盖 APE 从签名配置读到的 Basic 授权，该解释尚未被项目确认）。
-> 在维护者给出明确结论前，本适配只能当作离线研究与实验代码。
+依据 PR #27 的实车验证（明确写着 `VAPI_autopilotBase` 保持 Basic、EAP UI 可见）以及
+issue #64 线索，改为：
 
-1. 先确认隧道 2200 已连通、Mac 不休眠、车辆 P 挡、非 OTA 进行中；
-2. 只读预检：`cd mac && ./atom30012_eap_rollback.sh --status`，确认 `guard=none`、
-   `eap_installed=false`；
-3. 再次确认 `--libcheck` 的输入库哈希仍是 `fe6a68a5…`；
-4. guard-only **已实际通过**；如需复测：
+- 不写 `VAPI_autopilotBase`，让它保持 Basic；
+- keepalive 允许 QtCar 启动后补写一次 `VAPI_autopilot`（总写入上限 2 次，30s 退避）；
+- `apply` 在服务稳定后等待 36 秒让补写窗口生效，再严格回读；
+- 保留 Atom guard、guard 哈希自检、最终回读和自动回滚。
 
-   ```sh
-   cd mac
-   .venv/bin/python eap_mod.py --guard-only
-   # 验证 status：guard=atom30012、QtCar/QtCarVehicle run 稳定
-   .venv/bin/python eap_mod.py --status
-   ./atom30012_eap_rollback.sh --guard-only-revert
-   ```
+2027-01-01 实测结果：
 
-   `--guard-only` 会重启 QtCar/QtCarVehicle（屏幕会短暂黑一下），不写
-   `VAPI_autopilot`、不创建 keepalive；服务重启不稳定会自动撤销 guard。
-5. 只有 guard 实测通过后，才执行 apply：
-   `cd mac && .venv/bin/python eap_mod.py --apply`（或使用重打包后的 App D 区）；
-6. 验收：
-   - `--status` 显示 `guard=atom30012`、`flags.eap_guard_active=true`、
-     `flags.eap_running=true`、`flags.eap_enhanced=true`、`raw.vapi=Enhanced`、
-     `raw.vbase=Enhanced`；
-   - `steps` 里的 QtCar/QtCarVehicle 健康检查均为稳定运行；
-   - 观察若干分钟，无 QtCar 反复重启；
-   - 最终回读步骤必须为 `VAPI_autopilot=Enhanced`、`VAPI_autopilotBase=Enhanced`、
-     `GUI_actuallySmartSummonAvailable=true`、`GUI_useAutopark2=true`，并且界面
-     确实出现 EAP 相关选项；否则不算成功，应立即回滚；
-7. 回滚：`cd mac && ./atom30012_eap_rollback.sh`，然后确认：
-   - `guard=none`、`eap_disabled=true`、`eap_installed` 的 keepalive 已停；
-   - VAPI/vbase 恢复 Basic（`original.properties`）；
-   - QtCar/QtCarVehicle 正常；
-8. 重启测试（只在第 6 步稳定后）：车机重启 → guard 应为 `none`，keepalive 存在但
-   `.guard.missing` 置位且 VAPI 应为 Basic；再用 E 区「一键恢复」重挂 guard。
+- `apply` 返回 `ok=true`，未触发回滚。
+- 最终回读：`VAPI_autopilot=Enhanced`、`VAPI_autopilotBase=Basic`、
+  `GUI_actuallySmartSummonAvailable=true`、`GUI_useAutopark2=true`。
+- eap.log：
+  - 记录 EAP 相关原始值 10 行；
+  - 07:13:42 第 1 次写 VAPI（30s 后重试）；
+  - 07:14:13 第 2 次写 VAPI（60s 后重试）；
+  - 07:15:15 `VAPI_autopilot 已保持 Enhanced，清零重试计数`。
+- 60 秒后复查：`eap_vapi_retry=0`、`eap_vapi_gaveup=false`，VAPI 仍 Enhanced，
+  Base 仍 Basic，GUI 两个标志仍为 true；超过 2 分钟未回落。
+- 服务稳定：QtCar PID 24013 已运行 139s，QtCarVehicle PID 25099 已运行 130s。
+- 当前状态：**EAP 处于启用状态**，`guard=atom30012`，keepalive 运行，fixip hook 已写，
+  `original.properties` 为 10 行目标键。EAP 的 7 个开关均为目标值。
+
+这说明**技术状态层面**旧式策略在这台 Atom 300.12 上可行。仍需实车目视/功能确认：
+车机 UI 是否真的出现 EAP 选项、实际功能（如自动泊车/变道）是否可用。上游 issue #64
+的 AMD 旧策略曾出现值保持但 UI 无变化的情况，不能仅凭 DataValue 判断功能一定生效。
+
+## 当前复现 / 后续验证
+
+- 当前 EAP 已启用；重启后 guard 会丢，keepalive 检测到 guard 缺失会跳过写入，
+  需要重新 `eap_mod.py --apply` 或 App 的「E 车机重启后一键恢复」。
+- 如果确认 UI 没有实际 EAP 功能，执行 `cd mac && ./atom30012_eap_rollback.sh` 回滚。
+- 回滚会停 keepalive、按 10 行 `original.properties` 还原、移除 hook、置 disabled、
+  卸载 guard、恢复 xpin、重启 QtCar/QtCarVehicle 并清 `trs_state` 的 eap 标记。
 
 ## 回滚脚本
 
@@ -248,15 +236,18 @@ cd mac
 
 ## 未验证项 / 风险
 
-- **完整 EAP 已实车尝试但失败**：VAPI 在 QtCar 启动后回落 Basic，最终回读触发
-  自动回滚；guard 能加载且服务稳定，但当前无模块 EAP 方案不可用。
-- 上游最新反馈（#55 / #61 / #64 / #65）显示：Atom 300.12 仍不被支持；
-  AMD 300.12 也出现「值短暂 Enhanced 但实际无 EAP 选项」的情况。本分支只修复了
-  其中可确定的挂载校验与最终回读 bug，**不等于 EAP 功能已适配成功**。
-- Atom 300.12 写 `VAPI_autopilotBase=Enhanced` 是否与 AMD 行为一致未经验证；
-  若回读不通过，apply 会自动回滚，但可能出现一次界面重启。
-- `restartProcess()` 的 `ret` patch 是否足以覆盖 Atom 所有配置变更路径，未验证；
-- xpin 在 Atom 上的行为、重启后状态文件的一致性，未逐步验证；
+- **旧式策略已达到技术状态成功**（VAPI Enhanced + GUI true 稳定），但本车 UI 和实际
+  功能尚未由用户目视确认；不能把 DataValue 成功等同于 FSD/EAP 功能完全可用。
+- 上游最新反馈（#55 / #61 / #64 / #65）显示：Atom 300.12 仍不在上游支持列表内；
+  AMD 300.12 也出现过「值保持 Enhanced 但实际无 EAP 选项」的情况。
+- Atom 走旧式策略：不写 `VAPI_autopilotBase=Enhanced`（保持 Basic），该思路来自
+  PR #27 的 AMD 实车验证；在 Atom 上目前只确认了 DataValue 与 GUI 标志稳定。
+- `restartProcess()` 的 `ret` patch 已确认能加载且服务稳定，但「配置变化时确实不
+  重启 QtCar」这一拦截效果尚未用触发式测试单独验证。
+- Atom 300.12 没有 `/sys/kernel/security/xpin`；无 xpin 路径已实测，重启后的
+  guard/xpin 状态一致性未逐步验证。
+- 当前 EAP 已启用；重启后 guard 会丢失，重启测试尚未执行。若需要回到基线，使用
+  回滚脚本。
 - keepalive 每 5 秒对 5.4 MB 库做一次 SHA-256，有轻微 CPU 开销；若总线负载明显可改为
   先查 `/proc/mounts` 再算哈希；
 - App 的 EAP 状态 UI 还没有专门的 “guard” 指示灯（`--status` JSON 里有 `guard` 字段）；
