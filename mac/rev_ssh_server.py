@@ -10,7 +10,7 @@ if BASE not in sys.path:
     sys.path.insert(0, BASE)
 import sshkey  # 本机生成的 host_rev_key / id_rev.pub（不在仓库里）
 
-LOG = os.path.join(BASE, "rev_ssh.log")
+LOG = os.path.join(sshkey.run_dir(), "rev_ssh.log")  # 不写进 App 包（会破签名封条，见 sshkey.run_dir）
 sshkey.ensure()
 HOST_KEY = sshkey.path("host_rev_key")
 AUTH_PUB_FILE = sshkey.path("id_rev.pub")

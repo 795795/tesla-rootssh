@@ -7,6 +7,15 @@ enum Paths {
     static var scriptsDir: String { Bundle.main.resourcePath.map { $0 + "/scripts" } ?? "" }
     static let python = "/usr/bin/python3"
     static var vendor: String { scriptsDir + "/_vendor" }
+    /// 运行期可写目录：日志（*.out / *.log）、job.txt / remote / fixip.sh 都在这。
+    /// 不能写进 App 包：包内多出任何文件都会破坏代码签名封条（codesign 报
+    /// "a sealed resource is missing or invalid"），macOS 的 TCC 随即不再认「完全磁盘访问」授权，
+    /// 提权后写 /dev/rdiskN 仍 EPERM（Operation not permitted）。与 sshkey.run_dir() 是同一目录。
+    static var runDir: String {
+        let d = NSHomeDirectory() + "/Library/Application Support/TeslaRootSSH/run"
+        try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+        return d
+    }
     /// 本机生成的 id_tesla（不在仓库 / 发布物里，见 sshkey.py）
     static var sshKey: String {
         NSHomeDirectory() + "/Library/Application Support/TeslaRootSSH/ssh/id_tesla"
@@ -138,11 +147,6 @@ final class Backend: ObservableObject {
     @Published var restoreMsg = "点「查看记录」看已安装补丁记录"
     @Published var restoreBusy = false
 
-    // 豆包语音控车（assistant_mod.py：D-Bus 直调车控 + 豆包开关）
-    @Published var assistantStatus: [String: Any] = [:]
-    @Published var assistantMsg = "点「读取现状」查看豆包语音 / car-assist 状态"
-    @Published var assistantBusy = false
-
     private var agentProc: Process?
     private var revProc: Process?
 
@@ -249,7 +253,8 @@ final class Backend: ObservableObject {
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
         let a = args.map(Backend.q).joined(separator: " ")
         let cmd = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) \(Backend.q(name)) \(a)"
-        return await Backend.runAsync(cmd, env: ["PYTHONPATH": Paths.vendor])
+        // PYTHONDONTWRITEBYTECODE：别让 python 把 __pycache__ 写进 App 包（会破签名封条）
+        return await Backend.runAsync(cmd, env: ["PYTHONPATH": Paths.vendor, "PYTHONDONTWRITEBYTECODE": "1"])
     }
 
     // MARK: 服务
@@ -257,11 +262,13 @@ final class Backend: ObservableObject {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Paths.python)
         p.arguments = [Paths.scriptsDir + "/" + script]
-        p.currentDirectoryURL = URL(fileURLWithPath: Paths.scriptsDir)
+        // 工作目录 / 输出日志都放 runDir（不写进 App 包，见 Paths.runDir）
+        p.currentDirectoryURL = URL(fileURLWithPath: Paths.runDir)
         var env = ProcessInfo.processInfo.environment
         env["PYTHONPATH"] = Paths.vendor
+        env["PYTHONDONTWRITEBYTECODE"] = "1"   // 别写 __pycache__ 进 App 包（会破签名封条）
         p.environment = env
-        let logPath = Paths.scriptsDir + "/" + script + ".out"
+        let logPath = Paths.runDir + "/" + script + ".out"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         if let fh = FileHandle(forWritingAtPath: logPath) {
             p.standardOutput = fh; p.standardError = fh
@@ -448,7 +455,7 @@ extension Backend {
 
     // MARK: 日志
     func refreshLogs() {
-        let (_, o) = Backend.run("cd \(Backend.q(Paths.scriptsDir)) && tail -n 40 rev_ssh_server.py.out agent_server.py.out rev_ssh.log agent_srv.log 2>/dev/null")
+        let (_, o) = Backend.run("cd \(Backend.q(Paths.runDir)) && tail -n 40 rev_ssh_server.py.out agent_server.py.out rev_ssh.log agent_srv.log 2>/dev/null")
         logs = o.isEmpty ? "（暂无日志）" : o
     }
 
@@ -758,36 +765,6 @@ extension Backend {
         eapMsg = result
     }
 
-    // MARK: 豆包语音控车（assistant_mod.py）
-    func assistantRefresh() async {
-        assistantBusy = true; defer { assistantBusy = false }
-        let (rc, o) = await pyScript("assistant_mod.py", ["--status"])
-        guard rc == 0, let d = o.data(using: .utf8),
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
-            assistantMsg = "读取豆包语音状态失败"; assistantStatus = [:]; return
-        }
-        assistantStatus = j
-        assistantMsg = Backend.mcuFriendly(o)
-    }
-
-    func assistantApply() async {
-        assistantBusy = true; assistantMsg = "正在启用豆包（grok → grok.bak + speechrec 特征 + 重启 car-assist）…"
-        defer { assistantBusy = false }
-        let (_, o) = await pyScript("assistant_mod.py", ["--apply"])
-        let result = Backend.mcuFriendly(o)
-        await assistantRefresh()
-        assistantMsg = result
-    }
-
-    func assistantRevert() async {
-        assistantBusy = true; assistantMsg = "正在还原 grok 开关…"
-        defer { assistantBusy = false }
-        let (_, o) = await pyScript("assistant_mod.py", ["--revert"])
-        let result = Backend.mcuFriendly(o)
-        await assistantRefresh()
-        assistantMsg = result
-    }
-
     // MARK: 一键恢复（restore.py）
     func restoreShow() async {
         restoreBusy = true; defer { restoreBusy = false }
@@ -928,7 +905,7 @@ extension Backend {
 
 // MARK: - 页签
 enum Page: String, CaseIterable, Identifiable {
-    case home, config, cmd, files, ai, mcu, assistant
+    case home, config, cmd, files, ai, mcu
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -938,14 +915,12 @@ enum Page: String, CaseIterable, Identifiable {
         case .files:     return "文件管理"
         case .ai:        return "AI 帮改"
         case .mcu:       return "车机补丁"
-        case .assistant: return "豆包语音控车"
         }
     }
     var num: String {
         switch self {
         case .home: return "①"; case .config: return "②"; case .cmd: return "③"
         case .files: return "④"; case .ai: return "⑤"; case .mcu: return "⑥"
-        case .assistant: return "⑦"
         }
     }
     var icon: String {
@@ -956,7 +931,6 @@ enum Page: String, CaseIterable, Identifiable {
         case .files:     return "folder"
         case .ai:        return "sparkles"
         case .mcu:       return "video.badge.checkmark"
-        case .assistant: return "waveform"
         }
     }
 }
@@ -998,7 +972,6 @@ struct ContentView: View {
                 case .files:  FilesView(backend: backend)
                 case .ai:     AIView(backend: backend)
                 case .mcu:    MCUView(backend: backend)
-                case .assistant: AssistantView(backend: backend)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2012,95 +1985,6 @@ struct MCUView: View {
         if let sv = v as? NSScrollView { out.append(sv) }
         for c in v.subviews { out += _scrollViews(c) }
         return out
-    }
-}
-
-// MARK: - ⑦ 豆包语音控车（启用 / 禁用 + 状态回读）
-struct AssistantView: View {
-    @ObservedObject var backend: Backend
-
-    private var flags: [String: Any] { (backend.assistantStatus["flags"] as? [String: Any]) ?? [:] }
-    private var raw: [String: String] {
-        (backend.assistantStatus["raw"] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
-    }
-
-    private func chip(_ on: Bool, _ title: String) -> some View {
-        Text((on ? "● " : "○ ") + title)
-            .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
-            .background((on ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
-            .foregroundStyle(on ? Color.green : Color.secondary)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("豆包语音控车").font(.largeTitle).bold()
-                Text("启用 = /var/etc/features/grok 改名留备份（car-assist 启动参数变 --ass=doubao，"
-                     + "DV GUI_assistant=doubao）+ 开 speechrec 特征拉起语音识别 + 补 sentry runlevel 的语音服务软链"
-                     + " + 在 /home/thirdparty/doubao-bridge 装控车桥（听 ASR 文本自己调车控 D-Bus，"
-                     + "因为 CN 云端从不下发车控指令）+ 写 fixip.sh 开机自启。"
-                     + "禁用 = 把 grok 备份改回原名、删 speechrec 特征、停桥卸载、重启 car-assist。")
-                    .font(.subheadline).foregroundStyle(.secondary)
-
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 8) {
-                            chip(flags["assistant_doubao"] as? Bool ?? false, "豆包已启用")
-                            chip(flags["speechrec"] as? Bool ?? false, "speechrec 特征")
-                            chip(flags["car_assist_running"] as? Bool ?? false, "car-assist")
-                            chip(flags["speechrec_running"] as? Bool ?? false, "语音识别")
-                            chip(flags["wake_word_running"] as? Bool ?? false, "唤醒词")
-                            chip(flags["tts_running"] as? Bool ?? false, "TTS")
-                            chip(flags["sentry_links"] as? Bool ?? false, "sentry 链接")
-                            chip(flags["bridge_running"] as? Bool ?? false, "控车桥")
-                            Spacer()
-                            Button { Task { await backend.assistantRefresh() } } label: {
-                                Label("读取现状", systemImage: "arrow.clockwise")
-                            }.disabled(backend.assistantBusy || !backend.tunnelUp)
-                        }
-
-                        HStack(spacing: 10) {
-                            Button { Task { await backend.assistantApply() } } label: {
-                                Label("启用豆包控车", systemImage: "play.circle.fill")
-                            }.buttonStyle(.borderedProminent)
-                             .disabled(backend.assistantBusy || !backend.tunnelUp)
-                            Button { Task { await backend.assistantRevert() } } label: {
-                                Label("禁用并还原 grok", systemImage: "arrow.uturn.backward")
-                            }.disabled(backend.assistantBusy || !backend.tunnelUp)
-                            if backend.assistantBusy { ProgressView().controlSize(.small) }
-                            Spacer()
-                        }
-
-                        Text("当前：GUI_assistant=\(raw["GUI_assistant"] ?? "—")  "
-                             + "GUI_carAssistState=\(raw["GUI_carAssistState"] ?? "—")  "
-                             + "GUI_carAssistErrorCode=\(raw["GUI_carAssistErrorCode"] ?? "—")")
-                            .font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-                        Text("控车桥日志（/home/thirdparty/doubao-bridge/bridge.log 末行）：\(raw["blast"] ?? "—")")
-                            .font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-                        Text("控车怎么走：长按方向盘语音键 ≥650ms（STW_rightTop）→ VoiceButtonPressed + "
-                             + "GrokModeEngaged(\"doubao\") 建 chat 会话；桥监听 updateUserRequest 的识别文本，"
-                             + "命中「打开空调 / 温度调到二十六度 / 解锁 / 下一首 / 导航去…」等就调 "
-                             + "CarAssistHVAC / CarAssistControls / CarAssistMedia / CarAssistNavigationV2，"
-                             + "再用 TextToSpeech.sayVoiceCommandAck 播报。CN 云端只回语音不下发车控，"
-                             + "GUI_carAssistState 停在 Error/ClientDisconnected 是已知的。")
-                            .font(.caption2).foregroundStyle(.secondary)
-
-                        ScrollView {
-                            Text(backend.assistantMsg)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                        }
-                        .frame(height: 110)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    }.padding(6)
-                } label: { Label("豆包语音控车（features/grok → doubao）", systemImage: "mic.fill") }
-            }
-            .padding(20)
-        }
-        .onAppear {
-            if backend.assistantStatus.isEmpty { Task { await backend.assistantRefresh() } }
-        }
     }
 }
 
