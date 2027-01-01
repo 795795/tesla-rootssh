@@ -12,6 +12,7 @@
 # 用法：
 #   ./atom30012_eap_rollback.sh              # 回滚
 #   ./atom30012_eap_rollback.sh --status     # 只读查看当前状态
+#   ./atom30012_eap_rollback.sh --guard-only-revert  # 撤销 guard-only 测试
 #
 # 注意：需要 ① 页服务运行、隧道 2200 已连通；不依赖图形界面。
 set -u
@@ -35,8 +36,11 @@ case "${1:-}" in
   --status|status)
     exec "$PY" "$HERE/eap_mod.py" --status
     ;;
+  --guard-only-revert|guard-only-revert)
+    exec "$PY" "$HERE/eap_mod.py" --guard-only-revert
+    ;;
   -h|--help|help)
-    sed -n '1,26p' "$0"
+    sed -n '1,30p' "$0"
     ;;
   *)
     echo "用法: $0 [--status|--revert]" >&2

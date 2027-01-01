@@ -389,6 +389,13 @@ def libcheck(path):
             "msg": "不属于任何已知 300.12 guard"}
 
 
+def _restart_service_and_check(svc):
+    ok, o, e = ssh_ok(("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; " % (svc, svc)) +
+                      mcu_mod._service_health_command(svc, initial_wait=3), timeout=60)
+    healthy = ok and mcu_mod._service_is_running(o)
+    return healthy, (o or e).strip()[-200:] or "服务未报告稳定 run 状态"
+
+
 def status():
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
@@ -724,15 +731,114 @@ def revert():
             "steps": steps}
 
 
+def guard_only():
+    """只挂 Atom 300.12 重启保护并重启 QtCar 加载它；不写任何 VAPI/EAP 开关。
+
+    用于先验证 guard 本身可行。要求当前是干净的 Atom 原厂状态（无 EAP 安装/启用、
+    guard 未挂载）。成功后会留下 guard；测试完必须执行 guard_only_revert()。
+    """
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通（先恢复 ① 页服务）"}
+    st = status()
+    if not st.get("ok"):
+        return {"ok": False, "msg": "读取车机状态失败：%s" % st.get("msg")}
+    flags = st.get("flags") or {}
+    if (flags.get("eap_installed") or flags.get("eap_running") or
+            flags.get("eap_hook") or flags.get("eap_enhanced")):
+        return {"ok": False,
+                "msg": "检测到 EAP 已安装/启用；guard-only 只接受干净状态，请先完整回滚 EAP"}
+    if st.get("guard") == "atom30012":
+        return {"ok": False, "msg": "Atom guard 已经挂载；请用 --guard-only-revert 撤销"}
+    if st.get("guard") == "amd30012":
+        return {"ok": False, "msg": "检测到 AMD guard；拒绝执行 Atom guard-only 测试"}
+    if st.get("guard") != "none":
+        return {"ok": False, "msg": "当前 guard=%s，不是原厂状态，拒绝测试" % st.get("guard")}
+
+    steps = []
+    ok, det = _atom30012_prepare()
+    if not ok:
+        if det != "OTHER":
+            _atom30012_abort_prepare()
+        return {"ok": False, "msg": "Atom guard 挂载失败，未重启 QtCar：%s" % det,
+                "steps": [{"step": "挂载 Atom guard", "ok": False, "detail": det}]}
+    steps.append({"step": "挂载 Atom guard 并校验 target SHA-256", "ok": True,
+                  "detail": "精确哈希 + mountpoint + 补丁后哈希通过"})
+
+    for svc in ("qtcar", "qtcar-vehicle"):
+        healthy, detail = _restart_service_and_check(svc)
+        steps.append({"step": "重启并验证 %s 加载 guard" % svc, "ok": healthy, "detail": detail})
+        if not healthy:
+            rok, rdet = _atom30012_restore()
+            steps.append({"step": "服务不稳定，撤销 guard", "ok": rok, "detail": rdet[:200]})
+            ssh_ok("sv restart qtcar 2>/dev/null; sv restart qtcar-vehicle 2>/dev/null; echo restarted", timeout=30)
+            return {"ok": False,
+                    "msg": "guard 已挂载但服务重启不稳定，已尝试撤销 guard 并重启服务；请检查车机界面",
+                    "steps": steps}
+
+    st2 = status()
+    guard_ok = bool(st2.get("ok")) and st2.get("guard") == "atom30012"
+    steps.append({"step": "复核 guard 仍处于挂载状态", "ok": guard_ok,
+                  "detail": "guard=%s" % st2.get("guard")})
+    if not guard_ok:
+        _atom30012_restore()
+        ssh_ok("sv restart qtcar 2>/dev/null; sv restart qtcar-vehicle 2>/dev/null; echo restarted", timeout=30)
+        return {"ok": False, "msg": "guard 复核失败，已撤销并重启服务", "steps": steps}
+    return {"ok": True,
+            "msg": "Atom guard 已挂载，QtCar/QtCarVehicle 已重启并稳定运行；"
+                   "未写任何 VAPI/EAP 设置。测试完请执行 --guard-only-revert。",
+            "steps": steps, "guard": "atom30012"}
+
+
+def guard_only_revert():
+    """撤销 guard-only：卸载 Atom guard、恢复 xpin、重启 QtCar 加载原厂库。"""
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通（先恢复 ① 页服务）"}
+    st = status()
+    if not st.get("ok"):
+        return {"ok": False, "msg": "读取车机状态失败：%s" % st.get("msg")}
+    flags = st.get("flags") or {}
+    if (flags.get("eap_installed") or flags.get("eap_running") or
+            flags.get("eap_hook") or flags.get("eap_enhanced")):
+        return {"ok": False,
+                "msg": "EAP 仍在启用；请不要使用 guard-only-revert，改用 atom30012_eap_rollback.sh 完整回滚"}
+
+    ok, det = _atom30012_restore()
+    steps = [{"step": "卸载 Atom guard / 恢复 xpin / 校验原厂 SHA-256",
+              "ok": ok, "detail": det[:200]}]
+    if not ok:
+        return {"ok": False, "msg": "撤销 Atom guard 失败：%s" % det, "steps": steps}
+    was_active = "ATOM30012" in det
+    if was_active:
+        for svc in ("qtcar", "qtcar-vehicle"):
+            healthy, detail = _restart_service_and_check(svc)
+            steps.append({"step": "重启 %s 加载原厂库" % svc, "ok": healthy, "detail": detail})
+            if not healthy:
+                return {"ok": False, "msg": "guard 已撤销但 %s 重启后未稳定" % svc, "steps": steps}
+    st2 = status()
+    gone = bool(st2.get("ok")) and st2.get("guard") == "none"
+    steps.append({"step": "复核 guard 已卸载", "ok": gone, "detail": "guard=%s" % st2.get("guard")})
+    return {"ok": gone,
+            "msg": "Atom guard 已撤销，原厂库哈希已恢复" if gone else "guard 撤销后复核仍不是 none",
+            "steps": steps, "guard": st2.get("guard"), "was_active": was_active}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--revert", action="store_true")
+    ap.add_argument("--guard-only", action="store_true",
+                    help="Atom 300.12：仅挂 guard 并重启 QtCar，不写 VAPI/EAP（测试用）")
+    ap.add_argument("--guard-only-revert", action="store_true",
+                    help="Atom 300.12：撤销 guard-only 并重启 QtCar 加载原厂库")
     ap.add_argument("--libcheck", metavar="PATH", help="离线核对本地 libQtCarUtils 的 guard 哈希/字节")
     a = ap.parse_args()
     if a.libcheck:
         emit(libcheck(a.libcheck))
+    elif a.guard_only:
+        emit(guard_only())
+    elif a.guard_only_revert:
+        emit(guard_only_revert())
     elif a.status:
         emit(status())
     elif a.apply:
@@ -740,7 +846,7 @@ def main():
     elif a.revert:
         emit(revert())
     else:
-        emit({"ok": False, "msg": "需要 --status / --apply / --revert / --libcheck 之一"})
+        emit({"ok": False, "msg": "需要 --status / --apply / --revert / --guard-only / --guard-only-revert / --libcheck 之一"})
 
 
 if __name__ == "__main__":

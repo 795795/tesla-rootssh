@@ -277,5 +277,93 @@ class TestAtomRevertAndStatus(unittest.TestCase):
         self.assertTrue(r["flags"]["eap_guard_active"])
 
 
+class TestAtomGuardOnly(unittest.TestCase):
+    def _st(self, guard="none", **flags):
+        base = {
+            "eap_dir": False, "eap_installed": False, "eap_running": False,
+            "eap_hook": False, "eap_disabled": False, "eap_enhanced": False,
+            "eap_summon": False, "eap_autopark": False, "eap_vapi_gaveup": False,
+            "eap_vapi_retry": 0, "eap_guard_active": guard == "atom30012",
+        }
+        base.update(flags)
+        return {"ok": True, "guard": guard, "flags": base, "raw": {}}
+
+    def test_guard_only_refuses_eap_active_or_guard_present(self):
+        for st in (self._st("none", eap_installed=True),
+                   self._st("atom30012"),
+                   self._st("unknown")):
+            with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                    mock.patch.object(eap_mod, "status", return_value=st), \
+                    mock.patch.object(eap_mod, "_atom30012_prepare") as prep:
+                r = eap_mod.guard_only()
+            self.assertFalse(r["ok"])
+            prep.assert_not_called()
+
+    def test_guard_only_mounts_and_restarts_without_any_eap_write(self):
+        cmds = []
+        states = [self._st("none"), self._st("atom30012")]
+
+        def fake(cmd, timeout=90):
+            cmds.append(cmd)
+            if "SERVICE_STABLE" in cmd or "sv restart" in cmd:
+                return True, "run: x: (pid 10) 1s\nrun: x: (pid 10) 2s\nSERVICE_STABLE\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "status", side_effect=states) as st, \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(True, "ATOM30012")) as prep, \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake), \
+                mock.patch.object(trs_state, "set_flag", return_value=True) as setf:
+            r = eap_mod.guard_only()
+        self.assertTrue(r["ok"], r)
+        prep.assert_called_once_with()
+        self.assertEqual(st.call_count, 2)
+        setf.assert_not_called()
+        self.assertTrue(any("sv restart qtcar " in c for c in cmds))
+        self.assertTrue(any("sv restart qtcar-vehicle " in c for c in cmds))
+        # 只做 guard：不能写 VAPI 配置，也不能生成/启动 eap keepalive
+        self.assertFalse(any("VAPI_autopilot" in c for c in cmds))
+        self.assertFalse(any("base64 -d" in c for c in cmds))
+        self.assertFalse(any("eap-keepalive.sh" in c for c in cmds))
+
+    def test_guard_only_service_failure_restores_guard(self):
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "status", return_value=self._st("none")), \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(True, "ATOM30012")), \
+                mock.patch.object(eap_mod, "_atom30012_restore", return_value=(True, "ATOM30012")) as rest, \
+                mock.patch.object(eap_mod, "ssh_ok", return_value=(True, "down: qtcar\nSERVICE_UNSTABLE\n", "")):
+            r = eap_mod.guard_only()
+        self.assertFalse(r["ok"])
+        rest.assert_called_once_with()
+        self.assertIn("已尝试撤销", r["msg"])
+
+    def test_guard_only_revert_unmounts_and_restarts_original(self):
+        states = [self._st("atom30012"), self._st("none")]
+
+        def fake(cmd, timeout=90):
+            if "SERVICE_STABLE" in cmd or "sv restart" in cmd:
+                return True, "run: x: (pid 11) 1s\nrun: x: (pid 11) 2s\nSERVICE_STABLE\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "status", side_effect=states) as st, \
+                mock.patch.object(eap_mod, "_atom30012_restore", return_value=(True, "ATOM30012")) as rest, \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            r = eap_mod.guard_only_revert()
+        self.assertTrue(r["ok"], r)
+        rest.assert_called_once_with()
+        self.assertEqual(st.call_count, 2)
+        self.assertTrue(r["was_active"])
+
+    def test_guard_only_revert_refuses_when_eap_still_active(self):
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "status", return_value=self._st("atom30012", eap_running=True)), \
+                mock.patch.object(eap_mod, "_atom30012_restore") as rest:
+            r = eap_mod.guard_only_revert()
+        self.assertFalse(r["ok"])
+        rest.assert_not_called()
+        self.assertIn("atom30012_eap_rollback.sh", r["msg"])
+
+
 if __name__ == "__main__":
     unittest.main()

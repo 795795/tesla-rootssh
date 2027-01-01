@@ -48,7 +48,7 @@ xpin 状态文件        /home/thirdparty/eap-patch/.atom30012.xpin
   - `revert()` 同时清理 AMD / Atom 两种 guard。
   - 新增 `--libcheck PATH`：离线本地核对原厂哈希、偏移字节和补丁后哈希，不连接车机。
 - `mac/atom30012_eap_rollback.sh`：Mac 侧独立回滚入口（默认回滚，`--status` 只读）。
-- `tests/test_atom30012_eap.py`：13 个离线测试。
+- `tests/test_atom30012_eap.py`：18 个离线测试。
 - `mac/build.sh`：把回滚脚本打进 app 的 scripts 目录。
 
 ### 同步修复 issue #64 暴露的两个 bug
@@ -121,6 +121,8 @@ $ .venv/bin/python mac/eap_mod.py --libcheck atom_libQtCarUtils.so.1.0.0
 - `status` 能区分 `guard=none` 与 `guard=atom30012`；
 - mountpoint + 目标哈希校验（不再比较 `/proc/mounts` 源列）；
 - 最终回读为 Basic 时必须回滚，不能假成功。
+- guard-only 只挂 guard、重启 QtCar 加载，不写任何 VAPI/EAP，也不创建 keepalive；
+  服务失败会自动撤销 guard。
 
 当前车机侧只读状态（检查时）：
 
@@ -144,8 +146,21 @@ guard=none
 2. 只读预检：`cd mac && ./atom30012_eap_rollback.sh --status`，确认 `guard=none`、
    `eap_installed=false`；
 3. 再次确认 `--libcheck` 的输入库哈希仍是 `fe6a68a5…`；
-4. 执行 apply：`cd mac && .venv/bin/python eap_mod.py --apply`（或使用重打包后的 App D 区）；
-5. 验收：
+4. 先做 guard-only（只挂 guard 并重启 QtCar 加载，不写 VAPI）：
+
+   ```sh
+   cd mac
+   .venv/bin/python eap_mod.py --guard-only
+   # 验证 status：guard=atom30012、QtCar/QtCarVehicle run 稳定
+   .venv/bin/python eap_mod.py --status
+   ./atom30012_eap_rollback.sh --guard-only-revert
+   ```
+
+   `--guard-only` 会重启 QtCar/QtCarVehicle（屏幕会短暂黑一下），不写
+   `VAPI_autopilot`、不创建 keepalive；服务重启不稳定会自动撤销 guard。
+5. 只有 guard-only 通过后，才执行 apply：
+   `cd mac && .venv/bin/python eap_mod.py --apply`（或使用重打包后的 App D 区）；
+6. 验收：
    - `--status` 显示 `guard=atom30012`、`flags.eap_guard_active=true`、
      `flags.eap_running=true`、`flags.eap_enhanced=true`、`raw.vapi=Enhanced`、
      `raw.vbase=Enhanced`；
@@ -154,11 +169,11 @@ guard=none
    - 最终回读步骤必须为 `VAPI_autopilot=Enhanced`、`VAPI_autopilotBase=Enhanced`、
      `GUI_actuallySmartSummonAvailable=true`、`GUI_useAutopark2=true`，并且界面
      确实出现 EAP 相关选项；否则不算成功，应立即回滚；
-6. 回滚：`cd mac && ./atom30012_eap_rollback.sh`，然后确认：
+7. 回滚：`cd mac && ./atom30012_eap_rollback.sh`，然后确认：
    - `guard=none`、`eap_disabled=true`、`eap_installed` 的 keepalive 已停；
    - VAPI/vbase 恢复 Basic（`original.properties`）；
    - QtCar/QtCarVehicle 正常；
-7. 重启测试（只在第 5 步稳定后）：车机重启 → guard 应为 `none`，keepalive 存在但
+8. 重启测试（只在第 6 步稳定后）：车机重启 → guard 应为 `none`，keepalive 存在但
    `.guard.missing` 置位且 VAPI 应为 Basic；再用 E 区「一键恢复」重挂 guard。
 
 ## 回滚脚本
