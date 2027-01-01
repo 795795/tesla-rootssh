@@ -45,7 +45,26 @@ class TestAtomGuard(unittest.TestCase):
         self.assertIn("mount --bind", cmd)
         self.assertIn("PATCH_COPY_BAD", cmd)
         self.assertIn("TARGET_HASH_BAD", cmd)
+        self.assertIn("MOUNT_VERIFY_FAILED", cmd)
+        # /proc/mounts 的源列是底层块设备，不是 bind 源路径，不能用 $M == copy 判断
+        self.assertNotIn("$M", cmd)
         self.assertNotIn("/var/car-menu", cmd)
+
+    def test_atom_abort_unmounts_by_mountpoint_not_mount_source(self):
+        cmds = []
+
+        def fake(cmd, timeout=60):
+            cmds.append(cmd)
+            return True, "PREPARE_CLEANUP_OK", ""
+
+        with mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            ok, detail = eap_mod._atom30012_abort_prepare()
+        self.assertTrue(ok)
+        self.assertIn("PREPARE_CLEANUP_OK", detail)
+        cmd = cmds[0]
+        self.assertNotIn("$SRC", cmd)
+        self.assertIn("$2==t", cmd)
+        self.assertIn("umount", cmd)
 
     def test_atom_restore_targets_atom_copy_and_xpin(self):
         cmds = []
@@ -118,7 +137,8 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
                 return True, "run: qtcar: (pid 10) 1s\nrun: qtcar: (pid 10) 2s\nSERVICE_STABLE\n", ""
             if "setsid" in cmd:
                 return True, "launched\n", ""
-            return True, "VAPI_autopilot,Enhanced\nGUI_actuallySmartSummonAvailable,true\n", ""
+            return True, ("VAPI_autopilot,Enhanced\nVAPI_autopilotBase,Enhanced\n"
+                          "GUI_actuallySmartSummonAvailable,true\nGUI_useAutopark2,true\n"), ""
 
         with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
@@ -145,6 +165,51 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
         self.assertIsNotNone(ka)
         self.assertIn(eap_mod.ATOM30012_PATCHED_SHA, ka)
         self.assertIn(".guard.missing", ka)
+
+    def test_apply_atom_rolls_back_if_final_vapi_falls_back(self):
+        seen = []
+
+        def fake(cmd, timeout=90):
+            seen.append(cmd)
+            if "base64 -d" in cmd:
+                return True, "ok\n", ""
+            if "sv stop" in cmd:
+                return True, "stopped\n", ""
+            if "FEATURE_dasLaneSupportSystemEnabled" in cmd:
+                return True, "\n".join([
+                    "VAPI_autopilot,Enhanced",
+                    "VAPI_autopilotBase,Enhanced",
+                    "FEATURE_dasLaneSupportSystemEnabled,true",
+                    "FEATURE_dasDriveOnNavEnabled,true",
+                    "FEATURE_dasDriveOnNavMapsOkay,true",
+                    "FEATURE_enableTeslaLanePositionAlgo,true",
+                    "FEATURE_useWayLaneProb,true",
+                    "FEATURE_actuallySmartSummonEnabled,true",
+                    "FEATURE_teslaAutoparkDisabled,false",
+                ]) + "\n", ""
+            if "SERVICE_STABLE" in cmd:
+                return True, "run: qtcar: (pid 10) 1s\nrun: qtcar: (pid 10) 2s\nSERVICE_STABLE\n", ""
+            if "setsid" in cmd:
+                return True, "launched\n", ""
+            if cmd.startswith("sleep 2;"):
+                # 模拟 QtCar 启动后 VAPI / Base 被网关抹回 Basic（issue #64）
+                return True, ("VAPI_autopilot,Basic\nVAPI_autopilotBase,Basic\n"
+                              "GUI_actuallySmartSummonAvailable,false\nGUI_useAutopark2,false\n"), ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "_amd30012_prepare", return_value=(False, "OTHER")), \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(True, "ATOM30012")), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake), \
+                mock.patch.object(eap_mod.time, "sleep", return_value=None), \
+                mock.patch.object(eap_mod, "revert", return_value={"ok": True}) as rev, \
+                mock.patch.object(trs_state, "set_flag", return_value=True) as setf:
+            result = eap_mod.apply(do_autostart=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("最终回读 VAPI/GUI", result["msg"])
+        rev.assert_called_once()
+        setf.assert_not_called()
+        self.assertEqual(sum(1 for c in seen if c.startswith("sleep 2;")), 3)
 
     def test_apply_atom_guard_failure_aborts_before_writes(self):
         with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \

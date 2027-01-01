@@ -262,8 +262,10 @@ def _direct_guard_prepare(gid):
         "if ! awk -v t='%(lib)s' '$2==t{found=1} END{exit !found}' /proc/mounts; then "
         "mount --bind %(copy)s %(lib)s || exit 16; "
         "mount -o remount,bind,exec,nosuid,nodev %(lib)s 2>/dev/null || exit 17; fi; "
-        "M=$(awk -v t='%(lib)s' '$2==t{print $1}' /proc/mounts); "
-        "[ \"$M\" = '%(copy)s' ] || { echo MOUNT_VERIFY_FAILED; exit 18; }; "
+        # /proc/mounts 的源列是底层块设备（如 /dev/mapper/...），不是 bind 源路径；
+        # 只能用「目标确实是 mountpoint + 目标 SHA-256 == 补丁后哈希」来验证。
+        "awk -v t='%(lib)s' '$2==t{found=1} END{exit !found}' /proc/mounts "
+        "|| { echo MOUNT_VERIFY_FAILED; exit 18; }; "
         "T=$(sha256sum %(lib)s 2>/dev/null | awk '{print $1}'); "
         "[ \"$T\" = '%(patched)s' ] || { echo TARGET_HASH_BAD; exit 19; }; echo %(marker)s"
     ) % dict(g, eap_dir=EAP_DIR)
@@ -275,8 +277,8 @@ def _direct_guard_abort_prepare(gid):
     """Undo a partial prepare: unmount only our copy and restore saved xpin state."""
     g = DIRECT_GUARDS[gid]
     cmd = (
-        "SRC=$(awk -v t='%(lib)s' '$2==t{print $1}' /proc/mounts); "
-        "if [ \"$SRC\" = '%(copy)s' ]; then umount '%(lib)s' 2>/dev/null || umount -l '%(lib)s' 2>/dev/null || exit 24; fi; "
+        "if awk -v t='%(lib)s' '$2==t{found=1} END{exit !found}' /proc/mounts; then "
+        "umount '%(lib)s' 2>/dev/null || umount -l '%(lib)s' 2>/dev/null || exit 24; fi; "
         "X=$(cat %(xpin)s 2>/dev/null); case \"$X\" in 0|1) echo \"$X\" > /sys/kernel/security/xpin/enforce 2>/dev/null || exit 25;; esac; "
         "rm -f %(xpin)s; R=$(sha256sum %(lib)s 2>/dev/null | awk '{print $1}'); "
         "[ \"$R\" = '%(orig)s' ] || { echo PREPARE_CLEANUP_VERIFY_FAILED; exit 26; }; echo PREPARE_CLEANUP_OK"
@@ -625,10 +627,32 @@ def apply(do_autostart=True):
         steps.append({"step": "写开机自启钩子（fixip.sh）", "ok": hok,
                       "detail": hdet[:200]})
 
-    ok2, o2, e2 = ssh_ok("%s 2>/dev/null | grep -E '^(VAPI_autopilot|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),'"
-                         % LDVS, timeout=40)
-    steps.append({"step": "回读 VAPI/GUI", "ok": bool((o2 or "").strip()),
-                  "detail": (o2 or e2).strip()[-200:]})
+    # 服务启动后再回读最终值。仅判断输出非空不够：QtCar 启动后配置可能被抹回
+    # Basic，仍报成功（issue #64）。失败必须回滚，不能把「写进去过」当成功。
+    final_expected = {"VAPI_autopilot": "Enhanced"}
+    if is_guard:
+        final_expected["VAPI_autopilotBase"] = "Enhanced"
+        final_expected["GUI_actuallySmartSummonAvailable"] = "true"
+        final_expected["GUI_useAutopark2"] = "true"
+    final_ok = False
+    final_detail = ""
+    for _attempt in range(3):
+        ok2, o2, e2 = ssh_ok(
+            "sleep 2; %s 2>/dev/null | grep -E '^(VAPI_autopilot|VAPI_autopilotBase|"
+            "GUI_actuallySmartSummonAvailable|GUI_useAutopark2),'" % LDVS, timeout=40)
+        vals = {}
+        for line in (o2 or "").splitlines():
+            if "," in line:
+                k, _, v = line.partition(",")
+                vals[k.strip()] = v.strip()
+        final_detail = "; ".join("%s=%s" % (k, vals.get(k, "<missing>"))
+                                 for k in sorted(final_expected))
+        if all(vals.get(k) == v for k, v in final_expected.items()):
+            final_ok = True
+            break
+        time.sleep(3)
+    steps.append({"step": "最终回读 VAPI/GUI", "ok": final_ok,
+                  "detail": (final_detail or (e2 or "")).strip()[-300:]})
 
     bad = [s for s in steps if not s["ok"]]
     if bad:
