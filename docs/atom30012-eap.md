@@ -1,8 +1,8 @@
 # Atom 300.12 EAP 实验适配（guard-only 与旧式 VAPI 策略实车验证）
 
 > **状态：guard-only 实车通过；第一次完整 EAP（写 Base）失败并回滚；改用旧式
-> VAPI 策略（Base 保持 Basic + 启动后补写）后实车技术状态成功：VAPI_autopilot=Enhanced、
-> GUI=true，稳定保持超过 2 分钟，当前 EAP 处于启用状态。UI/功能仍需目视确认。
+> VAPI 策略（Base 保持 Basic + 启动后补写）后实车成功：VAPI_autopilot=Enhanced、
+> GUI=true，稳定保持；用户已目视确认车机界面出现 EAP 选项。当前 EAP 处于启用状态。
 > 分支基于 v1.1.14。**
 > 这不是上游已验证功能，也不是“保证不出问题”的方案。真车测试前请先看本文最后的
 > “未验证项 / 风险”。
@@ -202,9 +202,10 @@ issue #64 线索，改为：
 - 当前状态：**EAP 处于启用状态**，`guard=atom30012`，keepalive 运行，fixip hook 已写，
   `original.properties` 为 10 行目标键。EAP 的 7 个开关均为目标值。
 
-这说明**技术状态层面**旧式策略在这台 Atom 300.12 上可行。仍需实车目视/功能确认：
-车机 UI 是否真的出现 EAP 选项、实际功能（如自动泊车/变道）是否可用。上游 issue #64
-的 AMD 旧策略曾出现值保持但 UI 无变化的情况，不能仅凭 DataValue 判断功能一定生效。
+这说明**技术状态层面**旧式策略在这台 Atom 300.12 上可行。2027-01-01 用户已目视确认
+车机界面出现 EAP 选项（上游 issue #64 的 AMD 旧策略曾出现值保持但 UI 无变化，
+所以这一步是必要的实车确认）。实际驾驶功能（如自动泊车/变道）仍需在安全条件下
+验证；不要仅凭 UI 出现就假定所有功能完全可用。
 
 ## 当前复现 / 后续验证
 
@@ -236,8 +237,8 @@ cd mac
 
 ## 未验证项 / 风险
 
-- **旧式策略已达到技术状态成功**（VAPI Enhanced + GUI true 稳定），但本车 UI 和实际
-  功能尚未由用户目视确认；不能把 DataValue 成功等同于 FSD/EAP 功能完全可用。
+- **旧式策略已实车成功**：VAPI Enhanced + GUI true 稳定，用户已目视确认 EAP 选项出现；
+  实际驾驶功能仍需安全条件下验证，不能把 DataValue/UI 成功等同于所有功能完全可用。
 - 上游最新反馈（#55 / #61 / #64 / #65）显示：Atom 300.12 仍不在上游支持列表内；
   AMD 300.12 也出现过「值保持 Enhanced 但实际无 EAP 选项」的情况。
 - Atom 走旧式策略：不写 `VAPI_autopilotBase=Enhanced`（保持 Basic），该思路来自
