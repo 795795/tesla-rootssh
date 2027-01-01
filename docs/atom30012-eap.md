@@ -1,7 +1,7 @@
 # Atom 300.12 EAP 实验适配（离线阶段）
 
-> **状态：已完成离线适配，并在 2021 Model 3 / Atom 300.12 上完成 guard-only
-> 挂载、加载、回滚实测；未执行完整 EAP apply。分支基于 v1.1.14。**
+> **状态：guard-only 实车通过；完整 EAP 实车尝试失败（VAPI 回落 Basic）并已回滚。
+> 当前无模块 EAP 方案在这台 Atom 300.12 上不可用。分支基于 v1.1.14。**
 > 这不是上游已验证功能，也不是“保证不出问题”的方案。真车测试前请先看本文最后的
 > “未验证项 / 风险”。
 
@@ -126,6 +126,8 @@ $ .venv/bin/python mac/eap_mod.py --libcheck atom_libQtCarUtils.so.1.0.0
 - 最终回读为 Basic 时必须回滚，不能假成功。
 - guard-only 只挂 guard、重启 QtCar 加载，不写任何 VAPI/EAP，也不创建 keepalive；
   服务失败会自动撤销 guard。
+- `original.properties` 只记录 EAP 会写的键（含 guard 的 Base）；还原循环单键失败
+  继续执行并报告失败键。
 - 无 xpin 模块时跳过 xpin 保存/关闭步骤；失败时清理 guard 副本。
 
 ## 实车 guard-only 结果（2027-01-01）
@@ -145,9 +147,45 @@ $ .venv/bin/python mac/eap_mod.py --libcheck atom_libQtCarUtils.so.1.0.0
   - `guard=none`；EAP keepalive / hook 仍不存在；
   - `/home/thirdparty/eap-patch/` 为空目录，`/home/tesla/car-menu/` 无 guard 副本。
 
-**没有执行完整 `--apply`（未写 VAPI_autopilot / VAPI_autopilotBase，未启用 EAP）。**
+**该轮 guard-only 测试没有执行完整 `--apply`。**
 
-## 后续完整 EAP 测试步骤（尚未执行，需另行确认）
+## 完整 EAP 测试结果（2027-01-01，失败并自动回滚）
+
+在 guard-only 通过后执行了一次完整 `--apply`：
+
+- 成功阶段：guard 挂载，EAP 开关与 `VAPI_autopilot` / `VAPI_autopilotBase` 全部写入 Enhanced；
+  QtCar / QtCarVehicle 重启后服务稳定。
+- 最终回读失败（自动回滚）：
+  - `VAPI_autopilot = Basic`（回落）
+  - `VAPI_autopilotBase = Enhanced`
+  - `GUI_actuallySmartSummonAvailable = false`
+  - `GUI_useAutopark2 = false`
+- keepalive 日志：
+  - `set VAPI_autopilot 2 (was Basic)；第 1 次，30s 后再试`
+  - `VAPI_autopilot 首次写入后仍被抹回 Basic：停手，不再自动重写以避免 QtCar 重启循环`
+- 结论：**guard 能加载且不会让 QtCar 服务崩溃，但它不能阻止 `VAPI_autopilot`
+  被车机/网关抹回 Basic；当前无模块 EAP 方案在这台 Atom 300.12 上没有成功。**
+  这与上游 #64 / #65 的反馈一致。
+- 回滚过程中发现两处清理问题并已修复：
+  - `original.properties` 原来会记录全部 `FEATURE_*`（310 行），其中不可写的键会让
+    顺序 `sdv` 还原循环中途退出；现在只记录 EAP 真正会写的键（含 guard 的
+    `VAPI_autopilotBase`），并跳过 `@invalid`；
+  - 还原循环遇到单键失败不再整段退出，而是继续还原其余键、输出 `FAIL:<key>` 和
+    `RESTORE_TOTAL/FAILED`。
+  - 本次被遗留为 true 的 `FEATURE_enableTeslaLanePositionAlgo` 已手工恢复为基线
+    false；当前 EAP 相关键与基线逐项一致。
+- 测试后已清理 `/home/thirdparty/eap-patch` 测试目录。
+
+最终状态（清理后，只读核对）：
+
+```text
+guard=none, VAPI_autopilot=Basic, VAPI_autopilotBase=Basic
+eap_dir=false, eap_installed=false, eap_running=false, eap_hook=false
+libQtCarUtils sha256 = fe6a68a5…（原厂）
+EAP 相关键与 00:04 基线逐项一致
+```
+
+## 后续完整 EAP 尝试步骤（当前方案已失败，仅供参考）
 
 > **建议先暂缓上车。** 上游 issue #64（AMD）和 #65（Atom）指出：即使把值写进去
 > 甚至短暂保持 Enhanced，也可能没有真实的 EAP 界面/功能效果（常见解释是 MCU 侧
@@ -210,8 +248,8 @@ cd mac
 
 ## 未验证项 / 风险
 
-- **完整 EAP 没有实车验证**；这次只实测了 guard 的挂载/加载/回滚，
-  不代表 EAP 功能或 restartProcess 拦截效果已验证。
+- **完整 EAP 已实车尝试但失败**：VAPI 在 QtCar 启动后回落 Basic，最终回读触发
+  自动回滚；guard 能加载且服务稳定，但当前无模块 EAP 方案不可用。
 - 上游最新反馈（#55 / #61 / #64 / #65）显示：Atom 300.12 仍不被支持；
   AMD 300.12 也出现「值短暂 Enhanced 但实际无 EAP 选项」的情况。本分支只修复了
   其中可确定的挂载校验与最终回读 bug，**不等于 EAP 功能已适配成功**。

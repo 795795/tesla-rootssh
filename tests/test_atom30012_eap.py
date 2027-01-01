@@ -106,6 +106,10 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
         self.assertIn("跳过写入", script)
         self.assertIn("guard not active", script)
         self.assertIn("VAPI_autopilotBase=Enhanced", script)
+        # record_orig 只记录 EAP 会写的键，guard 构建必须包含 Base，不能记录全部 FEATURE_*
+        self.assertIn("VAPI_autopilotBase", script)
+        self.assertIn("FEATURE_dasLaneSupportSystemEnabled", script)
+        self.assertNotIn("FEATURE_[A-Za-z0-9_]+", script)
         # guard 检查必须在 record_orig / vapi_guard 写入前
         once_pos = script.index("once() {")
         self.assertLess(script.index(".guard.missing", once_pos),
@@ -240,8 +244,14 @@ class TestAtomKeepaliveAndApply(unittest.TestCase):
 
 class TestAtomRevertAndStatus(unittest.TestCase):
     def test_revert_runs_both_guards_and_clears_eap_state(self):
+        cmds = []
+
+        def fake(cmd, timeout=90):
+            cmds.append(cmd)
+            return True, "restored\n", ""
+
         with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
-                mock.patch.object(eap_mod, "ssh_ok", return_value=(True, "restored\n", "")), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake), \
                 mock.patch.object(eap_mod, "_remove_autostart_hook", return_value=(True, "removed")), \
                 mock.patch.object(eap_mod, "_amd30012_restore", return_value=(True, "OTHER")), \
                 mock.patch.object(eap_mod, "_atom30012_restore", return_value=(True, "ATOM30012")), \
@@ -252,6 +262,11 @@ class TestAtomRevertAndStatus(unittest.TestCase):
         self.assertIn("还原 AMD 300.12 QtCar 重启补丁", names)
         self.assertIn("还原 Atom 300.12 QtCar 重启补丁", names)
         setf.assert_called_once_with("eap", False)
+        # 还原循环遇到单个键失败也必须继续，并报告总数/失败数
+        restore_cmt = next(c for c in cmds if "RESTORE_TOTAL" in c)
+        self.assertIn("FAIL:$k", restore_cmt)
+        self.assertIn("[ \"$FAIL\" -eq 0 ] && echo restored", restore_cmt)
+        self.assertNotIn("exit 23", restore_cmt)
 
     def _status(self, libhash):
         base = ("__B__\n"

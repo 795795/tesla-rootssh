@@ -128,8 +128,14 @@ record_orig() {
   # 先写临时文件；只有真的读到内容才落盘（ldvs 读空时不能留下 0 字节的 original.properties，
   # 否则 revert 无法还原原值；每 5 秒的 keepalive 也会一直白写）
   _tmp="$ORIG.tmp"
-  "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \
-      | while IFS=, read -r k v; do echo "$k=$v"; done > "$_tmp" 2>/dev/null
+  # 只记录 EAP 真正会写/保持的键（features + VAPI_autopilot + guard 的 Base）；
+  # 不落盘全部 FEATURE_*，避免还原时写入无关配置或卡在只读/不可写键上。
+  "$LDVS" 2>/dev/null | grep -E '^(%ORIG_KEYS%),' \
+      | while IFS=, read -r k v; do
+          [ -n "$k" ] || continue
+          [ "$v" = "@invalid" ] && continue
+          echo "$k=$v"
+        done > "$_tmp" 2>/dev/null
   if [ -s "$_tmp" ]; then mv "$_tmp" "$ORIG"; log "recorded original -> $ORIG ($(wc -l < "$ORIG") lines)"
   else rm -f "$_tmp" "$ORIG"; fi
 }
@@ -355,9 +361,13 @@ def _keepalive_rendered(is_amd30012=False, guard_sha="", guard_lib=ATOM30012_LIB
             "  fi\n"
             "  rm -f \"$D/.guard.missing\"\n"
         ) % (guard_lib, guard_sha)
+    orig_keys = ["VAPI_autopilot"] + [k for k, _ in _features_list(is_amd30012)]
+    orig_keys += [f for _, f, _ in EAP_OPTIONAL]
+    orig_pattern = "|".join(sorted(set(orig_keys)))
     return (KEEPALIVE.replace("%EAP_DIR%", EAP_DIR)
             .replace("%EAP_PID%", EAP_PID)
             .replace("%EAP_FEATURES%", _features_str(is_amd30012))
+            .replace("%ORIG_KEYS%", orig_pattern)
             .replace("%GUARD_CHECK%", guard_check))
 
 
@@ -697,10 +707,12 @@ def revert():
 
     # 还原原始值（VAPI_autopilot 的 ldvs 读出来是枚举名，sdv 写回要数值：Basic=4/Enhanced=2/SelfDriving=3）
     restore_sh = (
-        "while IFS='=' read -r k v; do [ -n \"$k\" ] || continue; "
+        "N=0; FAIL=0; while IFS='=' read -r k v; do [ -n \"$k\" ] || continue; "
         "if [ \"$k\" = VAPI_autopilot ]; then case \"$v\" in "
         "Basic) v=4;; Enhanced) v=2;; SelfDriving) v=3;; esac; fi; "
-        "%s \"$k\" \"$v\" >/dev/null 2>&1 || exit 23; done < %s; echo restored"
+        "if %s \"$k\" \"$v\" >/dev/null 2>&1; then :; else echo \"FAIL:$k\"; FAIL=$((FAIL+1)); fi; "
+        "N=$((N+1)); done < %s; echo \"RESTORE_TOTAL=$N FAILED=$FAIL\"; "
+        "[ \"$FAIL\" -eq 0 ] && echo restored"
         % (SDV, EAP_ORIG))
     ok, o, e = ssh_ok(
         "if [ -s %s ]; then %s; else echo NO_ORIG; exit 22; fi" % (EAP_ORIG, restore_sh), timeout=90)
