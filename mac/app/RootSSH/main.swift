@@ -445,7 +445,7 @@ extension Backend {
 
     // MARK: Root SSH
     func openRootSSH() {
-        let inner = "ssh -i \(Paths.sshKey) -p 2200 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1"
+        let inner = "ssh -i \(Backend.q(Paths.sshKey)) -p 2200 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1"
         let esc = inner.replacingOccurrences(of: "\"", with: "\\\"")
         let osa = "tell application \"Terminal\" to do script \"\(esc)\"\ntell application \"Terminal\" to activate"
         _ = Backend.run("osascript -e \(Backend.q(osa))")
