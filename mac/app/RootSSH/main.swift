@@ -434,7 +434,12 @@ extension Backend {
 
     func inspectLVM() async {
         guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘"; return }
-        let (_, o) = await pyScript("lvm_usb.py", ["--inspect", selectedDisk])
+        // /dev/rdiskN 是 root:operator 640，普通用户 open() 必 EACCES。
+        // 与同页「扇区检查」一致：走 AppleScript 提权（TCC 归属 App 自身）。
+        let inner = "cd \(Backend.q(Paths.scriptsDir)) && PYTHONPATH=\(Backend.q(Paths.vendor)) \(Paths.python) \(Backend.q("lvm_usb.py")) --inspect \(Backend.q(selectedDisk))"
+        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
+        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        if o.contains("-128") { lvmMsg = "已取消检查。"; return }
         lvmMsg = "LVM 盘检查：\n" + Backend.lvmFriendly(o)
     }
 
