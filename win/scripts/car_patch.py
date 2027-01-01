@@ -30,6 +30,10 @@ NOELON_SVCS = [
     "urgent-canlogs", "gtw-logger", "drmlognotify", "paniclognotify",
     "crashlognotify", "shell-history-monitor", "bwlogger",
 ]
+# v1.1.10 及更早的 noelon 会把 hermes-livestream 一起桩化（v1.1.11 起留给实时画面）。
+# 升级用户车机上还留着那层 sleep 桩挂载：apply_noelon / revert_noelon / apply_live
+# 都要能卸掉它，否则桩会一直挡着原版 run（实时画面校验 RunSandbox=0）。
+NOELON_LEGACY_SVCS = ["hermes-livestream"]
 NE_STUB = "/var/lib/mcu-root-utils/no_elon/disabled.run"
 NE_MARK = "#__no_elon_stub__"
 ODIN_W = "/home/tesla/car-menu/odin"
@@ -237,6 +241,22 @@ def _bytes_match_target(old, target):
     return n >= 8 and old[:n] == target[:n]
 
 
+def _target_bytes(p):
+    """本条目的目标字节集合：当前 new + 旧版本目标 legacy_new。
+
+    summon 组 v1.1.11 把限值从 1000m 改成 10000m，升级用户的副本里还是旧版 1000m 字节；
+    记在 legacy_new 里仍认作「本组已打过」，再点启用就原地升到 10000m（不再判 unknown 卡死前置）。
+    """
+    out = [(p.get("new") or "").lower()]
+    out += [(x or "").lower() for x in (p.get("legacy_new") or [])]
+    return [x for x in out if x]
+
+
+def _is_new_bytes(p, cur):
+    """读到的字节是否已是本条目目标（含旧版目标 legacy_new）。"""
+    return (cur or "").lower() in _target_bytes(p)
+
+
 def _entry_same_site(a, b):
     """两条补丁是否指向同一函数/同一段地址（同 var 且同符号或地址区间重叠）。"""
     if a.get("var") != b.get("var"):
@@ -286,12 +306,14 @@ def _conflicting_other_entry(gid, p, profile=None):
 
 
 def _old_is_patched(gid, p, old, profile=None):
-    """读到的字节是否已是本条目或其它同站点条目的目标补丁字节。"""
-    if _bytes_match_target(old, p.get("new")):
-        return True
-    for _oid, q in _site_other_entries(gid, p, profile):
-        if _bytes_match_target(old, q.get("new")):
+    """读到的字节是否已是本条目或其它同站点条目的目标补丁字节（含旧版目标）。"""
+    for t in _target_bytes(p):
+        if _bytes_match_target(old, t):
             return True
+    for _oid, q in _site_other_entries(gid, p, profile):
+        for t in _target_bytes(q):
+            if _bytes_match_target(old, t):
+                return True
     return False
 
 
@@ -300,16 +322,17 @@ def _hit_poisoned(p, hit, profile=None, gid=None):
     old = (hit.get("old") or "").lower()
     if not old:
         return True
-    target = hit.get("new")
-    if not target:
-        e, _why = _entry_for_build(p, profile)
-        target = ((e or p).get("new") or "")
-    if _bytes_match_target(old, target):
+    e, _why = _entry_for_build(p, profile)
+    targets = _target_bytes(e or p)
+    if hit.get("new") and hit.get("new").lower() not in targets:
+        targets.append(hit["new"].lower())
+    if any(_bytes_match_target(old, t) for t in targets):
         return True
     # 同符号/同地址的其它组目标（包括长度/字节不同的冲突目标）也视为毒化
     for _oid, q in _site_other_entries(gid, p, profile):
-        if _bytes_match_target(old, q.get("new")):
-            return True
+        for t in _target_bytes(q):
+            if _bytes_match_target(old, t):
+                return True
     return False
 
 
@@ -510,7 +533,7 @@ def _other_engaged(other_gid, d):
     for i in _unique_entry_indices(other_gid, eff):
         q = eff[i]
         cur = (d.get("bt", {}).get("%s_%d" % (other_gid, i)) or "").lower()
-        if cur == (q.get("new") or "").lower():
+        if _is_new_bytes(q, cur):
             return True
     return False
 
@@ -521,7 +544,7 @@ def _all_entries_new(gid, d):
         return False
     for i, q in enumerate(eff):
         cur = (d.get("bt", {}).get("%s_%d" % (gid, i)) or "").lower()
-        if cur != (q.get("new") or "").lower():
+        if not _is_new_bytes(q, cur):
             return False
     return True
 
@@ -720,8 +743,9 @@ def _probe(ids, _cleanup_rounds=0, profile=None):
                          "2>/dev/null | tr -d ' \\n')\""
                          % (gid, i, p["off"], n, FILES[p["var"]]["copy"]))
     if "noelon" in ids:
-        lines.append("printf 'NS %%s\\n' \"$(grep -l '%s' /etc/sv/*/run 2>/dev/null | wc -l "
-                     "| tr -d ' ')\"" % NE_MARK)
+        lines.append("printf 'NS %%s\\n' \"$(for s in %s; do [ -f /etc/sv/$s/run ] && "
+                     "grep -q '%s' /etc/sv/$s/run 2>/dev/null && echo x; done | wc -l "
+                     "| tr -d ' ')\"" % (" ".join(NOELON_SVCS), NE_MARK))
         lines.append("printf 'NT %%s\\n' \"$(for s in %s; do [ -f /etc/sv/$s/run ] "
                      "&& echo x; done | wc -l | tr -d ' ')\"" % " ".join(NOELON_SVCS))
         lines.append("printf 'NK %%s\\n' \"$([ -f %s ] && echo 1)\"" % NE_STUB)
@@ -843,7 +867,7 @@ def _classify(g, d, enabled_groups=None):
     uniq, shared = [], []
     for i, p in enumerate(pats):
         cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
-        if cur == p["new"].lower():
+        if _is_new_bytes(p, cur):
             st = "new"
         elif cur == p["old"].lower():
             st = "old"
@@ -1026,7 +1050,7 @@ def apply_lib(gid, restart=True):
         out = []
         for i, p in enumerate(ps):
             cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
-            if cur != p["old"].lower() and cur != p["new"].lower():
+            if cur != p["old"].lower() and not _is_new_bytes(p, cur):
                 out.append("%s@%d 期望 %s 或 %s，实得 %s"
                            % (p["var"], p["off"], p["old"], p["new"], cur or "空"))
         return out
@@ -1166,7 +1190,7 @@ def revert_lib(gid):
     pats = _eff_patches(gid)
     for i, p in enumerate(pats):
         cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
-        if cur != p["new"].lower():
+        if not _is_new_bytes(p, cur):
             continue
         # 跨组共用条目：只有「也共用这一处字节」的其它组才可能依赖它；
         # 若该组还有自己的已打条目（它仍需要这处字节），保留不还原，
@@ -1210,7 +1234,7 @@ def revert_lib(gid):
                 if p["var"] != var:
                     continue
                 cur = (d_after["bt"].get("%s_%d" % (gid2, i)) or "").lower()
-                if cur == p["new"].lower():
+                if _is_new_bytes(p, cur):
                     still = True
         f = FILES[var]
         if still:
@@ -1266,6 +1290,18 @@ def apply_noelon():
         'echo "no_elon: this service is disabled"',
         "exec /bin/sleep 2147483647",
     ]
+    # 先卸掉旧版 noelon 留在 /etc/sv/hermes-livestream/run 上的 sleep 桩层：
+    # v1.1.11 起它不在 NOELON_SVCS 里，不主动清就会一直挡着实时画面的原版 run。
+    legacy = " ".join("/etc/sv/%s/run" % x for x in NOELON_LEGACY_SVCS)
+    ok_lg, o_lg, e_lg = ssh_ok("sh -c " + _q(
+        "for t in %s; do i=0; while [ $i -lt 8 ] && awk -v t=$t '$2==t' /proc/mounts | grep -q .; "
+        "do umount $t 2>/dev/null || umount -l $t 2>/dev/null; sleep 1; i=$((i+1)); done; done; "
+        "for s in %s; do sv restart $s 2>/dev/null; done; echo legacy_done"
+        % (legacy, " ".join(NOELON_LEGACY_SVCS))), timeout=120)
+    legacy_step = {"step": "清理旧版 noelon 遗留的 hermes-livestream 桩挂载",
+                   "ok": ok_lg and "legacy_done" in (o_lg or ""),
+                   "detail": (o_lg or e_lg).strip()[-120:]}
+
     svcs = " ".join(NOELON_SVCS)
     # printf '%s\n' 'line' ... 逐行写，避免 %s 没参数 → 空文件
     write_stub = ("printf '%s\\n' "
@@ -1294,6 +1330,7 @@ def apply_noelon():
     ok_stub = bool(ok) and exp > 0 and stub == exp
     steps.append({"step": "禁用后台服务（桩脚本）", "ok": ok_stub,
                   "detail": "已桩化 %d/%d 个实际存在的目标服务" % (stub, exp)})
+    steps.append(legacy_step)
 
     ens = ["mkdir -p %s" % ODIN_W]
     for orig, base, old, new in ODIN_FILES:
@@ -1324,10 +1361,15 @@ def apply_noelon():
 
 def revert_noelon():
     steps = []
-    svcs = " ".join(NOELON_SVCS)
+    # 连旧版 noelon 桩过的 hermes-livestream 一起卸：v1.1.11 把它从 NOELON_SVCS 删了，
+    # 只按当前列表遍历永远卸不掉老桩那层（/proc/mounts 上叠 2 层，实时画面校验 RunSandbox=0）。
+    all_svcs = " ".join(NOELON_SVCS + [x for x in NOELON_LEGACY_SVCS if x not in NOELON_SVCS])
     ok, o, e = ssh_ok("sh -c " + _q(
-        "for s in %s; do umount /etc/sv/$s/run 2>/dev/null; sv restart $s 2>/dev/null; done; echo done"
-        % svcs), timeout=180)
+        "for s in %s; do t=/etc/sv/$s/run; i=0; "
+        "while [ $i -lt 8 ] && awk -v t=$t '$2==t' /proc/mounts | grep -q .; do "
+        "umount $t 2>/dev/null || umount -l $t 2>/dev/null; sleep 1; i=$((i+1)); done; "
+        "sv restart $s 2>/dev/null; done; echo done"
+        % all_svcs), timeout=180)
     steps.append({"step": "恢复后台服务（卸桩并重启）", "ok": ok, "detail": (o or e).strip()[-80:]})
     cmds = ["umount %s 2>/dev/null" % orig for orig, _b, _o, _n in ODIN_FILES]
     cmds += ["rm -f %s/%s" % (ODIN_W, b) for _o2, b, _o, _n in ODIN_FILES]
