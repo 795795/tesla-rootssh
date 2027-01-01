@@ -256,9 +256,12 @@ def _direct_guard_prepare(gid):
         "C=$(sha256sum %(copy)s 2>/dev/null | awk '{print $1}'); "
         "[ \"$C\" = '%(patched)s' ] || { echo PATCH_COPY_BAD; exit 13; }; "
         "chmod 755 %(copy)s || exit 14; "
+        # Atom 300.12 实测没有 xpin 模块（/sys/kernel/security/xpin 不存在）；
+        # 与 mcu_mod.xpin_off 一致：有模块才保存状态并关掉，没有就跳过。
+        "if [ -e /sys/kernel/security/xpin/enforce ]; then "
         "if [ ! -f %(xpin)s ]; then X=$(cat /sys/kernel/security/xpin/enforce 2>/dev/null); "
         "case \"$X\" in 0|1) echo \"$X\" > %(xpin)s;; esac; fi; "
-        "echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || exit 15; "
+        "echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || exit 15; fi; "
         "if ! awk -v t='%(lib)s' '$2==t{found=1} END{exit !found}' /proc/mounts; then "
         "mount --bind %(copy)s %(lib)s || exit 16; "
         "mount -o remount,bind,exec,nosuid,nodev %(lib)s 2>/dev/null || exit 17; fi; "
@@ -280,7 +283,7 @@ def _direct_guard_abort_prepare(gid):
         "if awk -v t='%(lib)s' '$2==t{found=1} END{exit !found}' /proc/mounts; then "
         "umount '%(lib)s' 2>/dev/null || umount -l '%(lib)s' 2>/dev/null || exit 24; fi; "
         "X=$(cat %(xpin)s 2>/dev/null); case \"$X\" in 0|1) echo \"$X\" > /sys/kernel/security/xpin/enforce 2>/dev/null || exit 25;; esac; "
-        "rm -f %(xpin)s; R=$(sha256sum %(lib)s 2>/dev/null | awk '{print $1}'); "
+        "rm -f %(copy)s %(xpin)s; R=$(sha256sum %(lib)s 2>/dev/null | awk '{print $1}'); "
         "[ \"$R\" = '%(orig)s' ] || { echo PREPARE_CLEANUP_VERIFY_FAILED; exit 26; }; echo PREPARE_CLEANUP_OK"
     ) % g
     ok, out, err = ssh_ok(cmd, timeout=60)
@@ -757,10 +760,15 @@ def guard_only():
     steps = []
     ok, det = _atom30012_prepare()
     if not ok:
+        clean = None
         if det != "OTHER":
-            _atom30012_abort_prepare()
+            clean = _atom30012_abort_prepare()
+        failure_steps = [{"step": "挂载 Atom guard", "ok": False, "detail": det}]
+        if clean is not None:
+            failure_steps.append({"step": "失败清理（卸载/删副本/恢复 xpin）",
+                                  "ok": bool(clean[0]), "detail": (clean[1] or "")[:200]})
         return {"ok": False, "msg": "Atom guard 挂载失败，未重启 QtCar：%s" % det,
-                "steps": [{"step": "挂载 Atom guard", "ok": False, "detail": det}]}
+                "steps": failure_steps}
     steps.append({"step": "挂载 Atom guard 并校验 target SHA-256", "ok": True,
                   "detail": "精确哈希 + mountpoint + 补丁后哈希通过"})
 

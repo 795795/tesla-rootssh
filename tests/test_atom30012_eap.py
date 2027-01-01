@@ -46,6 +46,7 @@ class TestAtomGuard(unittest.TestCase):
         self.assertIn("PATCH_COPY_BAD", cmd)
         self.assertIn("TARGET_HASH_BAD", cmd)
         self.assertIn("MOUNT_VERIFY_FAILED", cmd)
+        self.assertIn("if [ -e /sys/kernel/security/xpin/enforce ]; then", cmd)
         # /proc/mounts 的源列是底层块设备，不是 bind 源路径，不能用 $M == copy 判断
         self.assertNotIn("$M", cmd)
         self.assertNotIn("/var/car-menu", cmd)
@@ -65,6 +66,8 @@ class TestAtomGuard(unittest.TestCase):
         self.assertNotIn("$SRC", cmd)
         self.assertIn("$2==t", cmd)
         self.assertIn("umount", cmd)
+        self.assertIn(eap_mod.ATOM30012_COPY, cmd)
+        self.assertIn("rm -f", cmd)
 
     def test_atom_restore_targets_atom_copy_and_xpin(self):
         cmds = []
@@ -325,6 +328,18 @@ class TestAtomGuardOnly(unittest.TestCase):
         self.assertFalse(any("VAPI_autopilot" in c for c in cmds))
         self.assertFalse(any("base64 -d" in c for c in cmds))
         self.assertFalse(any("eap-keepalive.sh" in c for c in cmds))
+
+    def test_guard_only_prepare_failure_cleans_without_restart(self):
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "status", return_value=self._st("none")), \
+                mock.patch.object(eap_mod, "_atom30012_prepare", return_value=(False, "TARGET_HASH_BAD")), \
+                mock.patch.object(eap_mod, "_atom30012_abort_prepare", return_value=(True, "PREPARE_CLEANUP_OK")) as clean, \
+                mock.patch.object(eap_mod, "ssh_ok") as remote:
+            r = eap_mod.guard_only()
+        self.assertFalse(r["ok"])
+        clean.assert_called_once_with()
+        remote.assert_not_called()
+        self.assertTrue(any(s["step"].startswith("失败清理") for s in r["steps"]))
 
     def test_guard_only_service_failure_restores_guard(self):
         with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
