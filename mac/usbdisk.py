@@ -361,8 +361,20 @@ def disk_info(dev: str) -> dict:
                 sectors=total // 512)
 
 
+def _own_to_user(path: str) -> None:
+    """sudo 下写出的备份是 root 属主：还给 SUDO_UID 的真用户，否则用户自己删不掉。"""
+    try:
+        import sshkey
+        sshkey.own_to_user(path)
+    except Exception:
+        pass
+
+
 def backup_root() -> str:
-    d = os.path.expanduser('~/Library/Application Support/TeslaRootSSH/backups')
+    """扇区备份目录。sudo 跑的（写盘走 `终端 + sudo`，HOME 会变成 /var/root）要按
+    SUDO_UID 的真实用户家目录取，否则备份落到 root 家目录、GUI 的「恢复原扇区」找不到。"""
+    import sshkey
+    d = os.path.join(sshkey.appdata_dir(), 'backups')
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -521,7 +533,9 @@ def write_tail(dev: str, cmd: bytes):
             if len(orig) != bps:
                 raise IOError('读原扇区失败（只读到 %d / %d 字节）' % (len(orig), bps))
             bname = '%s_LBA%d_%s.bak' % (info['node'].split('/')[-1], lba, time.strftime('%Y%m%d_%H%M%S'))
-            open(os.path.join(backup_root(), bname), 'wb').write(orig)
+            bp = os.path.join(backup_root(), bname)
+            open(bp, 'wb').write(orig)
+            _own_to_user(bp)   # sudo 下 root 属主 → 还给真用户
             buf = bytearray(orig)
             buf[in_sector:in_sector + 512] = sec
             f.seek(sector_off); f.write(bytes(buf)); f.flush(); os.fsync(f.fileno())

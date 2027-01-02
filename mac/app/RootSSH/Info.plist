@@ -14,6 +14,7 @@
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>写盘 / 查盘需要打开「终端」执行 sudo 命令（TCC 按「终端」的责任进程放行整盘设备访问）。</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHumanReadableCopyright</key><string>Tesla Root SSH (macOS port) - for authorized research only</string>
 </dict>

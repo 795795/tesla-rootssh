@@ -14,11 +14,38 @@ NAMES = ("id_tesla", "id_rev", "host_rev_key")
 
 
 def appdata_dir():
-    """app 私有目录（mac: ~/Library/Application Support/TeslaRootSSH；win: %APPDATA%\\TeslaRootSSH）。"""
+    """app 私有目录（mac: ~/Library/Application Support/TeslaRootSSH；win: %APPDATA%\\TeslaRootSSH）。
+
+    sudo 跑的（TCC 写盘走 `终端 + sudo`，sudoers 的 env_reset 会把 HOME 改成 /var/root）：
+    这时 `~` 不是用户在 macOS 上的那个家目录 —— 备份 / 诊断日志会落到 /var/root 里用户看不见。
+    有 SUDO_UID 就按它的 passwd 家目录取（拿不到再退回 `~`）。
+    """
     if os.name == "nt":
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
         return os.path.join(base, "TeslaRootSSH")
-    return os.path.expanduser("~/Library/Application Support/TeslaRootSSH")
+    home = os.path.expanduser("~")
+    uid = os.environ.get("SUDO_UID")
+    if uid and os.geteuid() == 0:
+        try:
+            import pwd
+            home = pwd.getpwuid(int(uid)).pw_dir or home
+        except Exception:
+            pass
+    return os.path.join(home, "Library", "Application Support", "TeslaRootSSH")
+
+
+def own_to_user(path):
+    """sudo 下写出的文件（扇区备份）属主是 root：还给 SUDO_UID 的真用户，
+    否则用户自己在访达里删不掉 / 打不开。非 sudo 或失败时什么也不做。"""
+    uid = os.environ.get("SUDO_UID")
+    if not (uid and os.geteuid() == 0):
+        return
+    try:
+        import pwd
+        pw = pwd.getpwuid(int(uid))
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+    except Exception:
+        pass
 
 
 def key_dir():

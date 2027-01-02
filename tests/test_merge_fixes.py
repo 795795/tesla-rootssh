@@ -16,6 +16,13 @@ if MAC_DIR not in sys.path:
     sys.path.insert(0, MAC_DIR)
 
 import mcu_mod  # noqa: E402
+
+# 测试套件离线护栏：单测不许真的连上车机（隧道开着时把 mcu_mod.ssh 按「不通」处理）
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _offline  # noqa: E402,F401
+
 import car_patch  # noqa: E402
 import car_config  # noqa: E402
 import restore  # noqa: E402

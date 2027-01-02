@@ -216,11 +216,12 @@ def cmd_emit_esp32_headers(outdir):
 
 
 def appdata_dir():
-    """app 的私有目录（mac: ~/Library/Application Support/TeslaRootSSH；win: %APPDATA%\\TeslaRootSSH）。"""
-    if os.name == "nt":
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-        return os.path.join(base, "TeslaRootSSH")
-    return os.path.expanduser("~/Library/Application Support/TeslaRootSSH")
+    """app 的私有目录（mac: ~/Library/Application Support/TeslaRootSSH；win: %APPDATA%\\TeslaRootSSH）。
+
+    走 sshkey.appdata_dir()：sudo 跑的时候它按 SUDO_UID 的真实用户家目录取
+    （HOME 被 sudoers env_reset 改成 /var/root，直接 expanduser 会落错地方）。
+    """
+    return sshkey.appdata_dir()
 
 
 def load_blob():

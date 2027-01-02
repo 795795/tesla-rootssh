@@ -188,6 +188,65 @@ final class Backend: ObservableObject {
                   .replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
+    /// 通过 Terminal.app 提权执行写盘命令（TCC 责任进程 = Terminal.app）。
+    ///
+    /// 为什么不用 `do shell script ... with administrator privileges`：那条路是 AppleScript /
+    /// 授权子系统另起一个 root shell 会话，tccd 判它「无图形访问」
+    /// （日志 `Auth Right: Denied (Service Policy)` / `auth_reason=5` /
+    /// `clientHasGraphicsAccess: 0`），哪怕 App 自己拿到了「完全磁盘访问」也不会继承给这条
+    /// 后台会话 —— euid=0 写 /dev/rdiskN 照样 `Operation not permitted(1)`，重签 / 重勾 / 清 TCC
+    /// 都无效。Terminal 是前台 GUI 进程，用户给「终端」勾上完全磁盘访问后，它起的 sudo 子进程
+    /// 按 Terminal 的责任进程过 TCC，写盘才放行。
+    ///
+    /// 命令输出重定向到 runDir 下的 `term_<tag>.out`（由用户 shell 建文件，属主是当前用户），
+    /// 末尾追加 `__RC__ <exit>` 收尾；这里轮询该文件直到结束或超时。
+    nonisolated static func runViaTerminal(_ shellCmd: String, tag: String,
+                                           timeout: TimeInterval = 900) async -> (Int32, String) {
+        let outPath = Paths.runDir + "/term_\(tag).out"
+        try? FileManager.default.removeItem(atPath: outPath)
+        let oq = q(outPath)
+        // 关掉终端窗口 / Ctrl-C 时给 __RC__ 收尾（否则一直等到超时、界面卡在 busy）
+        let trap = "trap \"printf '\\n__RC__ 130\\n' >> \(oq); exit 130\" HUP TERM INT"
+        let script = trap + "; " + shellCmd
+            + " > \(oq) 2>&1; printf '\\n__RC__ %d\\n' $? >> \(oq); exit"
+        let osa = "tell application \"Terminal\"\nactivate\ndo script \(osaq(script))\nend tell"
+        let (orc, oo) = await runAsync("osascript -e \(q(osa))")
+        if orc != 0 {
+            return (orc, "osascript 无法驱动「终端」：\(oo)\n"
+                    + "（系统设置 → 隐私与安全性 → 自动化 里允许 RootSSH 控制「终端」后重试）")
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let txt = try? String(contentsOfFile: outPath, encoding: .utf8),
+               let r = txt.range(of: "__RC__ ", options: .backwards) {
+                let tail = txt[r.upperBound...].prefix(while: { $0.isNumber })
+                if let rc = Int32(String(tail)) {
+                    return (rc, String(txt[..<r.lowerBound]))
+                }
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return (124, "终端窗口里等待超时（\(Int(timeout)) 秒）：请在终端里输入登录密码并回车，"
+                + "或查看终端窗口里的输出。")
+    }
+
+    /// 写盘失败时补一句 TCC 提示：整盘设备要「完全磁盘访问」才放行，而写盘是在「终端」里 sudo。
+    nonisolated static func permHint(_ o: String) -> String {
+        let s = o.lowercased()
+        guard s.contains("operation not permitted") || s.contains("permission denied") else { return "" }
+        return "\n提示：整盘设备要「完全磁盘访问」才放行。写盘在「终端」里 sudo 执行，"
+             + "请在 系统设置 → 隐私与安全性 → 完全磁盘访问 里勾上「终端」(Terminal.app)，"
+             + "然后完全退出并重开「终端」再试。"
+    }
+
+    /// sudo 会丢掉环境变量（sudoers env_reset）：PYTHONPATH / PYTHONDONTWRITEBYTECODE
+    /// 只能经 `sudo env K=V ...` 传给 root 的 python —— 否则 import 不到 _vendor，
+    /// 且 root 会在 App 包内写 __pycache__ 把签名封条弄坏。
+    /// 跟在 sudo 后面的固定前缀，不含用户输入，可直接拼进命令串。
+    nonisolated static var envPrefix: String {
+        "env PYTHONPATH=\(q(Paths.vendor)) PYTHONDONTWRITEBYTECODE=1"
+    }
+
     /// 把 make_usb.py 的 JSON 结果转成用户能直接看懂的提示。
     /// 关键：不要把整段 JSON 塞进界面（会被截断，恰好丢掉最有用的字段）。
     nonisolated static func friendly(_ o: String) -> String {
@@ -347,43 +406,41 @@ extension Backend {
                    + (selectedDisk.isEmpty ? "" : "\n当前选中：\(selectedDisk)")
             return
         }
-        usbMsg = "② 只写末 512 字节到 \(selectedDisk)，请输入系统密码…"
+        usbMsg = "② 只写末 512 字节到 \(selectedDisk)，请在「终端」里输入登录密码…"
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
+        // 走 Terminal.app + sudo（见 runViaTerminal）：AppleScript 管理员提权那条 root 会话
+        // 被 tccd 判为「无图形访问」拒绝 FDA，euid=0 也写不进 /dev/rdiskN。
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(selectedDisk)) \(Backend.q(ip))"
-        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
-        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        let inner = "sudo \(Backend.q(exe)) --write-tail \(Backend.q(selectedDisk)) \(Backend.q(ip))"
+        let (rc, o) = await Backend.runViaTerminal(inner, tag: "write_tail")
         busy = false
-        if o.contains("-128") { usbMsg = "已取消写入。"; return }
         if rc == 0 && o.contains("\"ok\": true") {
             usbMsg = "✅ 制作成功：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
         } else {
-            usbMsg = "❌ 制作失败：\n\(Backend.friendly(o))"
+            usbMsg = "❌ 制作失败：\n\(Backend.friendly(o))\(Backend.permHint(o))"
         }
     }
 
     func inspectDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --inspect \(Backend.q(selectedDisk))"
+        let py = "sudo \(Backend.envPrefix) \(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --inspect \(Backend.q(selectedDisk))"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
-        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        let (_, o) = await Backend.runViaTerminal(script, tag: "inspect_disk")
         usbMsg = "扇区检查：\n" + o
     }
 
     func restoreDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk))"
+        let py = "sudo \(Backend.envPrefix) \(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk))"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
-        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        let (_, o) = await Backend.runViaTerminal(script, tag: "restore_disk")
         usbMsg = "恢复原扇区：\n" + o
     }
 
     // MARK: 300.12（LVM 触发链，整盘 128 MiB，会清空 U 盘）
     /// ① 用当前选中的网卡 IP 生成 128 MiB LVM 镜像（lvm_usb.py --build，含 REV_HOSTS）
-    /// ② 以 App 自身身份 osascript 提权整盘写入（TCC 归属同 createUSB）。
+    /// ② 由「终端」sudo 起 App 自身的 --write-lvm 整盘写入（TCC 责任进程 = 终端，见 runViaTerminal）。
     func createLVMUSB() async {
         guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘（点“刷新 U 盘”）"; return }
         let ip = selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic
@@ -420,13 +477,11 @@ extension Backend {
                    + (selectedDisk.isEmpty ? "" : "\n当前选中：\(selectedDisk)")
             return
         }
-        lvmMsg = "③ 整盘写入 128 MiB 到 \(selectedDisk)（会清空该 U 盘），请输入系统密码…"
+        lvmMsg = "③ 整盘写入 128 MiB 到 \(selectedDisk)（会清空该 U 盘），请在「终端」里输入登录密码…"
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        let inner = "\(Backend.q(exe)) --write-lvm \(Backend.q(selectedDisk)) \(Backend.q(img))"
-        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
-        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        let inner = "sudo \(Backend.q(exe)) --write-lvm \(Backend.q(selectedDisk)) \(Backend.q(img))"
+        let (rc, o) = await Backend.runViaTerminal(inner, tag: "write_lvm")
         lvmBusy = false
-        if o.contains("-128") { lvmMsg = "已取消写入。"; return }
         if rc == 0 && o.contains("\"ok\": true") {
             lvmMsg = "✅ 300.12 LVM 触发盘制作成功：整盘 128 MiB，会清空 U 盘原有数据。"
                   + "\n插到车机 USB 口，等 5~10 秒再拔掉。"
@@ -435,26 +490,24 @@ extension Backend {
                        + "（或 Linux ice 5.4.302-PLK）。"
             }
         } else {
-            lvmMsg = "❌ LVM 写盘失败：\n\(Backend.friendly(o))"
+            lvmMsg = "❌ LVM 写盘失败：\n\(Backend.friendly(o))\(Backend.permHint(o))"
         }
     }
 
     func inspectLVM() async {
         guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘"; return }
         // /dev/rdiskN 是 root:operator 640，普通用户 open() 必 EACCES。
-        // 与同页「扇区检查」一致：走 AppleScript 提权（TCC 归属 App 自身）。
-        let inner = "cd \(Backend.q(Paths.scriptsDir)) && PYTHONPATH=\(Backend.q(Paths.vendor)) \(Paths.python) \(Backend.q("lvm_usb.py")) --inspect \(Backend.q(selectedDisk))"
-        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
-        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        if o.contains("-128") { lvmMsg = "已取消检查。"; return }
+        // 与同页「扇区检查」一致：Terminal + sudo（见 runViaTerminal，AppleScript 提权那条
+        // root 会话被 TCC 判「无图形访问」拒绝 FDA）。
+        let inner = "cd \(Backend.q(Paths.scriptsDir)) && sudo \(Backend.envPrefix) \(Paths.python) \(Backend.q("lvm_usb.py")) --inspect \(Backend.q(selectedDisk))"
+        let (_, o) = await Backend.runViaTerminal(inner, tag: "inspect_lvm")
         lvmMsg = "LVM 盘检查：\n" + Backend.lvmFriendly(o)
     }
 
     // MARK: Root SSH
     func openRootSSH() {
         let inner = "ssh -i \(Backend.q(Paths.sshKey)) -p 2200 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1"
-        let esc = inner.replacingOccurrences(of: "\"", with: "\\\"")
-        let osa = "tell application \"Terminal\" to do script \"\(esc)\"\ntell application \"Terminal\" to activate"
+        let osa = "tell application \"Terminal\" to do script \(Backend.osaq(inner))\ntell application \"Terminal\" to activate"
         _ = Backend.run("osascript -e \(Backend.q(osa))")
     }
 
@@ -1036,6 +1089,9 @@ struct HomeView: View {
                         }
                         Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2，扇区 \(curDisk?.bps.map(String.init) ?? "512") 字节），只写末尾 512 字节，不会清空文件")
                             .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                        Text("写盘在「终端」里 sudo 执行（TCC 按「终端」的责任进程放行整盘设备）：首次使用请在 "
+                             + "系统设置 → 隐私与安全性 → 完全磁盘访问 里勾上「终端」一次，并在弹窗里允许本 App 控制「终端」。")
+                            .font(.caption).foregroundStyle(.secondary)
                         HStack(spacing: 10) {
                             Button("扇区检查") { Task { await backend.inspectDisk() } }
                             Button("恢复 U 盘原扇区") { Task { await backend.restoreDisk() } }
@@ -1876,8 +1932,10 @@ struct MCUView: View {
                 let eflags = (backend.eapStatus["flags"] as? [String: Any]) ?? [:]
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("原理：非 AMD 300.12 需先启用 summon「配置变化不自动重启」并确认挂载；"
-                             + "常驻 keepalive 每 5 秒核对写回，开机自启挂在 /home/tesla/fixip.sh 末尾。"
+                        Text("原理：AMD 300.12 / Atom 300.12 按 libQtCarUtils 精确哈希挂「配置变化不自动重启」"
+                             + " guard 补丁（Atom 走旧式 VAPI 策略：VAPI_autopilotBase 保持 Basic）；"
+                             + "其它构建需先启用 summon「配置变化不自动重启」并确认挂载；"
+                             + "常驻 keepalive 每 5 秒核对写回（带 guard 哈希自检），开机自启挂在 /home/tesla/fixip.sh 末尾。"
                              + "刻意不碰 FSD 专属开关（实测会 DAS_autopilotState=Unavailable）。")
                             .font(.caption).foregroundStyle(.secondary)
 
@@ -2019,9 +2077,10 @@ struct RootSSHApp: App {
             var hint = ""
             if r.fd == nil {
                 if euid == 0 {
-                    hint = "已是 root 仍被拒 → 本 App 的完全磁盘访问授权无效或未生效。"
-                         + "ad-hoc 签名每次重新构建 CDHash 都会变，旧授权条目会显示勾选但匹配不上。"
-                         + "请先在「完全磁盘访问」里删掉所有 RootSSH 条目，重新添加当前 App，然后彻底退出重开。"
+                    hint = "已是 root 仍被拒 → TCC 按责任进程判定：写盘是从「终端」sudo 起来的，"
+                         + "请在「完全磁盘访问」里勾上「终端」(Terminal.app)，彻底退出重开终端再试。"
+                         + "（AppleScript 的 with administrator privileges 起的 root 会话被 tccd 判为"
+                         + "无图形访问，永远不继承 FDA，所以写盘改走 Terminal。）"
                 } else {
                     hint = "当前不是 root（euid=\(euid)）。整盘设备对非 root 一律 EPERM，请用管理员权限运行。"
                 }

@@ -15,6 +15,13 @@ if MAC_DIR not in sys.path:
 import car_patch  # noqa: E402
 import mcu_mod  # noqa: E402
 
+# 测试套件离线护栏：单测不许真的连上车机（隧道开着时把 mcu_mod.ssh 按「不通」处理）
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _offline  # noqa: E402,F401
+
+
 
 class _FakeDevice(object):
     """离线模拟车机副本字节（summon 旧版 1000m / 新版 10000m 混用时）。"""

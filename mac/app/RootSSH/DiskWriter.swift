@@ -3,12 +3,15 @@ import IOKit
 
 // MARK: - 原生写盘（不经 python 子进程）
 //
-// 为什么必须在 App 二进制里做：
-// TCC 的授权归属是「真正发起 open() 的那个进程」。日志实测显示，经 python 子进程
-// 写 /dev/rdiskN 时 tccd 记录的 responsible_path 是 python3.13 而不是 RootSSH.app，
-// 于是用户在「完全磁盘访问」里给 RootSSH.app 勾选再多也不生效——那条路径压根不在
-// RootSSH.app 的授权名下。把 open/write 搬进本进程后归属即 RootSSH.app，
-// 用户已有的 FDA 授权直接生效。
+// 为什么必须在 App 二进制里做：TCC 的授权归属是「真正发起 open() 的那个进程」。
+// 经 python 子进程写 /dev/rdiskN 时 tccd 记录的 responsible_path 是 python3.13 而不是
+// RootSSH.app，用户在「完全磁盘访问」里给 RootSSH.app 勾选再多也不生效。
+//
+// v1.1.15 起：写盘由「终端」sudo 起本 App 的 --write-tail / --write-lvm 子命令执行
+// （见 main.swift → Backend.runViaTerminal）。TCC 按「终端」这个前台进程的责任进程
+// 放行 FDA —— 之前用 AppleScript `do shell script ... with administrator privileges`
+// 起的 root 会话被判「无图形访问」（Denied (Service Policy) / auth_reason=5 /
+// clientHasGraphicsAccess: 0），即使 App 自己有 FDA、euid=0 也写不进 /dev/rdiskN。
 //
 // 落点算法与 usbdisk.py 的 _payload_offset 一致：
 //   off = (total / 512 - 2) * 512;  sectorOff = off / bps * bps
@@ -46,7 +49,7 @@ enum DiskWriter {
     ///   3) diskutil info -plist（子进程读 IORegistry）
     static func geometryDiag(_ dev: String) -> (g: Geometry?, err: String) {
         var errs: [String] = []
-        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "disk")
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
         let raw = dev.hasPrefix("/dev/rdisk") ? dev
                   : dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
         for p in (raw == base ? [base] : [raw, base]) {
@@ -116,7 +119,7 @@ enum DiskWriter {
     }
 
     static func diskutilGeometry(_ dev: String) -> (total: Int, bps: Int)? {
-        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "disk")
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         p.arguments = ["info", "-plist", base]
@@ -139,7 +142,7 @@ enum DiskWriter {
             return "设备节点 \(dev) 不存在：U 盘可能已拔出或重新枚举（盘号变了）——点「刷新 U 盘」重选后再试。"
         }
         return "设备节点存在但读不到容量：确认选的是整盘 U 盘（/dev/diskN）而不是分区或合成 APFS 容器；"
-             + "外接盘拔插一次后点「刷新 U 盘」；仍不行看「完全磁盘访问」有没有给 RootSSH.app 授权。"
+             + "外接盘拔插一次后点「刷新 U 盘」；仍不行看「完全磁盘访问」有没有给「终端」授权（写盘从终端 sudo）。"
     }
 
     static func geometryErrText(_ dev: String, _ err: String) -> String {
@@ -158,7 +161,7 @@ enum DiskWriter {
     struct Opened { var fd: Int32?; var path: String; var errs: [String] }
 
     static func openRW(_ dev: String) -> Opened {
-        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "disk")
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
         let raw = dev.hasPrefix("/dev/rdisk") ? dev
                   : dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
         var errs: [String] = []
@@ -174,7 +177,7 @@ enum DiskWriter {
     /// /dev/rdiskN 也会拿到 Resource busy / Operation not permitted。
     @discardableResult
     static func unmount(_ dev: String) -> String {
-        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "disk")
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         p.arguments = ["unmountDisk", "force", base]
@@ -206,8 +209,15 @@ enum DiskWriter {
         return (cd, adhoc, id)
     }
 
+    /// sudo 下 HOME 是 /var/root（sudoers env_reset），备份要落回真实用户家目录，
+    /// 否则 GUI 的「恢复原扇区」在 ~/Library/Application Support/TeslaRootSSH/backups 找不到。
     static func backupDir() -> String {
-        let d = NSHomeDirectory() + "/Library/Application Support/TeslaRootSSH/backups"
+        var home = NSHomeDirectory()
+        if geteuid() == 0, let uidStr = ProcessInfo.processInfo.environment["SUDO_UID"],
+           let uid = uid_t(uidStr), let pw = getpwuid(uid), let dir = pw.pointee.pw_dir {
+            home = String(cString: dir)
+        }
+        let d = home + "/Library/Application Support/TeslaRootSSH/backups"
         try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
         return d
     }
@@ -257,8 +267,9 @@ enum DiskWriter {
         guard let fd = op.fd else {
             msg = "两条写盘路径都被拒绝：" + op.errs.joined(separator: "；")
             if geteuid() == 0 {
-                msg += "｜已是 root 仍被拒，说明 TCC 未覆盖本进程，请在「完全磁盘访问」"
-                     + "勾选 RootSSH.app 后彻底退出重开"
+                msg += "｜已是 root 仍被拒：写盘是在「终端」里 sudo 起来的，TCC 按「终端」的责任进程"
+                     + "判定 → 请在「完全磁盘访问」里勾上「终端」(Terminal.app)，"
+                     + "完全退出并重开终端再试"
             }
             return done()
         }
@@ -274,7 +285,13 @@ enum DiskWriter {
             return done()
         }
         backup = "\(dev.split(separator: "/").last ?? "disk")_LBA\(lba)_\(stamp()).bak"
-        try? Data(orig).write(to: URL(fileURLWithPath: backupDir() + "/" + backup))
+        let bakPath = backupDir() + "/" + backup
+        try? Data(orig).write(to: URL(fileURLWithPath: bakPath))
+        // sudo 下写的备份是 root 的：还给真实用户，否则用户自己删不掉 / 改不了
+        if geteuid() == 0, let uidStr = ProcessInfo.processInfo.environment["SUDO_UID"],
+           let uid = uid_t(uidStr), let pw = getpwuid(uid) {
+            chown(bakPath, uid, pw.pointee.pw_gid)
+        }
 
         // 改尾部 512 字节后整块写回
         var buf = orig
@@ -354,8 +371,9 @@ enum DiskWriter {
         guard let fd = op.fd else {
             msg = "两条写盘路径都被拒绝：" + op.errs.joined(separator: "；")
             if geteuid() == 0 {
-                msg += "｜已是 root 仍被拒，说明 TCC 未覆盖本进程，请在「完全磁盘访问」"
-                     + "勾选 RootSSH.app 后彻底退出重开"
+                msg += "｜已是 root 仍被拒：写盘是在「终端」里 sudo 起来的，TCC 按「终端」的责任进程"
+                     + "判定 → 请在「完全磁盘访问」里勾上「终端」(Terminal.app)，"
+                     + "完全退出并重开终端再试"
             }
             return done()
         }
